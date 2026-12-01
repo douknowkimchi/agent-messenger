@@ -4465,6 +4465,29 @@ describe('KakaoTalkClient', () => {
       client.close()
     })
 
+    it('keeps a full large roster distinct from the stable first thousand names', async () => {
+      const rows = Array.from({ length: 1870 }, (_, i) => ({ userId: makeLong(i + 1), nickName: String(i + 1) }))
+      mockGetChannelInfo.mockResolvedValue(memberChannelInfo(rows.length, rows.slice(0, 5)))
+      mockGetAllMembers.mockResolvedValue({ statusCode: 0, body: { members: rows } })
+      const client = await new KakaoTalkClient().login({ oauthToken: 'synthetic', userId: '1' })
+      try {
+        const full = await client.getMemberSnapshot('100')
+        expect(full.complete).toBe(true)
+        expect(full.members.map(row => row.user_id)).toEqual(rows.map(row => row.nickName))
+        mockGetAllMembers.mockResolvedValue({ statusCode: 0, body: { members: rows.slice(0, 1000), token: 1 } })
+        await expect(client.getMemberSnapshot('100')).rejects.toMatchObject({ memberSnapshotFailure: {
+          firstActiveCount: 1870, secondActiveCount: 1870, firstMemberCount: 1000, secondMemberCount: 1000,
+        } })
+        const display = await client.getConfirmedMemberNamesOnce('100')
+        expect(display.names.map(row => row.user_id)).toEqual(rows.slice(0, 1000).map(row => row.nickName))
+        expect(mockGetAllMembers).toHaveBeenCalledTimes(6)
+        expect(mockEnterRoom).not.toHaveBeenCalled()
+        expect(mockMarkRead).not.toHaveBeenCalled()
+      } finally {
+        client.close()
+      }
+    })
+
     it('returns a stable CHATINFO GETMEM snapshot without CHATONROOM', async () => {
       const visible = [
         {

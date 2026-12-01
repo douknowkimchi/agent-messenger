@@ -2120,12 +2120,34 @@ export class KakaoTalkClient {
     return this.getMessagesOnSession(session!, chatId, { count }, check)
   }
 
-  async getMessages(chatId: string, options?: { count?: number; from?: string }): Promise<KakaoMessage[]> {
-    return this.getMessagesOnSession(await this.acquireSession(), chatId, options)
+  async getMessages(chatId: string, options?: { count?: number; from?: string; recentAfter?: string }): Promise<KakaoMessage[]> {
+    const anchor = options?.recentAfter
+    const count = options?.count ?? 20
+    if (anchor !== undefined) {
+      if (options?.from !== undefined || typeof anchor !== 'string' || readStateId(anchor) !== anchor || anchor === '0') {
+        throw new KakaoTalkError('Invalid recent history anchor', 'invalid_log_id')
+      }
+      if (!Number.isInteger(count) || count < 1 || count > 100) {
+        throw new KakaoTalkError('Invalid recent count', 'invalid_message_page_count')
+      }
+    }
+    const session = await this.acquireSession()
+    if (anchor !== undefined) {
+      // The caller observed this real log in the same room. It only chooses
+      // the starting position: the provider must still prove the suffix.
+      const tail = await this.getMessagesOnSession(session, chatId, { count, from: anchor })
+      // getMessagesOnSession orders the distinct rows by native log ID.
+      if (tail.length === count && BigInt(tail[0]!.log_id) > BigInt(anchor)) return tail
+      // A completed interval can be too short (e.g. after room re-entry).
+      // The anchored interval may already have used SYNCMSG. Only bulk EOF
+      // from the start may fill the missing prefix; never start a second sync.
+      return this.getMessagesOnSession(session, chatId, { count, bulkOnly: true })
+    }
+    return this.getMessagesOnSession(session, chatId, options)
   }
 
   private async getMessagesOnSession(session: LocoSession, chatId: string,
-    options?: { count?: number; from?: string }, readOnlyCheck?: () => void): Promise<KakaoMessage[]> {
+    options?: { count?: number; from?: string; bulkOnly?: true }, readOnlyCheck?: () => void): Promise<KakaoMessage[]> {
     try {
       this.assertHistorySession(session)
       readOnlyCheck?.()
@@ -2166,7 +2188,7 @@ export class KakaoTalkClient {
           }
 
           const maxLog = findMaxLogId(batch, 'logId')
-          if (!maxLog || maxLog.lessThanOrEqual(cur)) {
+          if (!maxLog || maxLog.toUnsigned().lessThanOrEqual(cur.toUnsigned())) {
             throw new KakaoTalkError('message_history_stalled', 'message_history_stalled')
           }
           if (response.body.eof === true) {
@@ -2194,8 +2216,12 @@ export class KakaoTalkClient {
 
       if (readOnlyCheck) throw new KakaoTalkError('Recent suffix not proved by bounded read-only pages', 'message_history_unavailable')
       if (!bulkStopped) {
-        throw new Error('message_history_page_limit')
+        throw Object.assign(new Error('message_history_page_limit'), {
+          historyStage: 'MCHATLOGS', pagesRead: MAX_PAGES,
+        })
       }
+
+      if (options?.bulkOnly) throw new Error('message_history_unavailable')
 
       // CHATONROOM represents entering a room and can advance unread state on
       // the server. Use CHATINFO for a fresh target, then SYNCMSG with zero
@@ -2244,7 +2270,8 @@ export class KakaoTalkClient {
         if (!maxLog || maxLog.toUnsigned().lessThanOrEqual(cur.toUnsigned())) {
           throw new Error('message_history_stalled')
         }
-        if (maxLog.toUnsigned().greaterThanOrEqual(maxLogId)) {
+        if (maxLog.toUnsigned().greaterThan(maxLogId)) throw new Error('message_history_invalid')
+        if (maxLog.toUnsigned().equals(maxLogId)) {
           reachedEnd = true
           break
         }
@@ -2252,7 +2279,9 @@ export class KakaoTalkClient {
         cur = maxLog
       }
       if (!reachedEnd) {
-        throw new Error('message_history_page_limit')
+        throw Object.assign(new Error('message_history_page_limit'), {
+          historyStage: 'SYNCMSG', pagesRead: MAX_PAGES,
+        })
       }
 
       return formatMessages(allMessages, count, chatId, this.nameCache)

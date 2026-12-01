@@ -2139,14 +2139,15 @@ export class KakaoTalkClient {
       // getMessagesOnSession orders the distinct rows by native log ID.
       if (tail.length === count && BigInt(tail[0]!.log_id) > BigInt(anchor)) return tail
       // A completed interval can be too short (e.g. after room re-entry).
-      // Only that answered interval can lead to the ordinary start-of-room
-      // read. A refusal, page cap or lost session propagates immediately.
+      // The anchored interval may already have used SYNCMSG. Only bulk EOF
+      // from the start may fill the missing prefix; never start a second sync.
+      return this.getMessagesOnSession(session, chatId, { count, bulkOnly: true })
     }
     return this.getMessagesOnSession(session, chatId, options)
   }
 
   private async getMessagesOnSession(session: LocoSession, chatId: string,
-    options?: { count?: number; from?: string }, readOnlyCheck?: () => void): Promise<KakaoMessage[]> {
+    options?: { count?: number; from?: string; bulkOnly?: true }, readOnlyCheck?: () => void): Promise<KakaoMessage[]> {
     try {
       this.assertHistorySession(session)
       readOnlyCheck?.()
@@ -2219,6 +2220,8 @@ export class KakaoTalkClient {
           historyStage: 'MCHATLOGS', pagesRead: MAX_PAGES,
         })
       }
+
+      if (options?.bulkOnly) throw new Error('message_history_unavailable')
 
       // CHATONROOM represents entering a room and can advance unread state on
       // the server. Use CHATINFO for a fresh target, then SYNCMSG with zero

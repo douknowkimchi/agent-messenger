@@ -164,6 +164,55 @@ describe('recent history proof', () => {
     expect(mchat.mock.calls.map(call => String(call[1][0]))).toEqual(['10', '0'])
   })
 
+  it('does not enter SYNCMSG twice when a short synced tail needs the start and that bulk read fails', async () => {
+    mchat.mockResolvedValueOnce(packet({ chatLogs: [] }))
+      .mockRejectedValueOnce(new Error('synthetic bulk transport failure'))
+    info.mockResolvedValue(packet({ chatInfo: { chatId: 100, lastLogId: 12 } }))
+    sync.mockResolvedValue(packet({ chatLogs: [log(11), log(12)], isOK: true }))
+
+    await expect((await client()).getMessages('100', { count: 3, recentAfter: '10' })).rejects.toMatchObject({
+      code: 'get_messages_failed', cause: { message: 'message_history_unavailable' },
+    })
+    expect(mchat.mock.calls.map(call => String(call[1][0]))).toEqual(['10', '0'])
+    expect(info).toHaveBeenCalledTimes(1)
+    expect(sync.mock.calls.map(call => call.map(String))).toEqual([['100', '0', '10', '12']])
+  })
+
+  for (const length of [50, 51]) {
+    it(`requires 50 distinct rows strictly after the anchor among ${length} returned rows`, async () => {
+      const rows = Array.from({ length }, (_, i) => log(100 + i))
+      mchat.mockResolvedValueOnce(packet({ chatLogs: rows, eof: true }))
+      mchat.mockResolvedValueOnce(packet({ chatLogs: [log(99), ...rows], eof: true }))
+      const result = await (await client()).getMessages('100', { count: 50, recentAfter: '100' })
+      expect(result.map(row => row.log_id)).toEqual(Array.from({ length: 50 }, (_, i) => String(100 + length - 50 + i)))
+      expect(mchat.mock.calls.map(call => String(call[1][0]))).toEqual(length === 50 ? ['100', '0'] : ['100'])
+      expect(sync).not.toHaveBeenCalled()
+    })
+  }
+
+  for (const stage of ['MCHATLOGS', 'SYNCMSG']) {
+    for (const endPage of [50, 51]) {
+      it(`accepts only an end within 50 pages: ${stage} end on page ${endPage}`, async () => {
+        let page = 0
+        if (stage === 'MCHATLOGS') {
+          mchat.mockImplementation(async () => packet({ chatLogs: [log(++page)], eof: page === endPage }))
+        } else {
+          info.mockResolvedValueOnce(packet({ chatInfo: { chatId: 100, lastLogId: endPage } }))
+          sync.mockImplementation(async () => packet({ chatLogs: [log(++page)], isOK: page === endPage }))
+        }
+        const read = (await client()).getMessages('100', { count: 50 })
+        if (endPage === 50) {
+          expect((await read).map(row => row.log_id)).toEqual(Array.from({ length: 50 }, (_, i) => String(i + 1)))
+        } else {
+          await expect(read).rejects.toMatchObject({
+            code: 'get_messages_failed', cause: { message: 'message_history_page_limit', historyStage: stage, pagesRead: 50 },
+          })
+        }
+        expect(page).toBe(50)
+      })
+    }
+  }
+
   it('rejects a foreign anchored row or a sync row beyond the exact target without restarting', async () => {
     const c = await client()
     mchat.mockResolvedValueOnce(packet({ chatLogs: [log(4, 999)], eof: true }))

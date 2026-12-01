@@ -94,7 +94,7 @@ describe('recent history proof', () => {
   }
 
   for (const response of [
-    packet({ chatLogs: [], isOK: true }),
+    packet({ chatLogs: [], isOK: false }),
     packet({ chatLogs: [log(3, 200)], isOK: true }),
     packet({ chatLogs: [log(1)], isOK: true }),
     { statusCode: -1, body: { error: 'connection closed' } },
@@ -111,7 +111,9 @@ describe('recent history proof', () => {
   it('rejects an MCHATLOGS page cap instead of returning an old prefix as recent', async () => {
     let page = 0
     mchat.mockImplementation(async () => packet({ chatLogs: [log(++page)], eof: false }))
-    await expect((await client()).getMessages('100', { count: 2 })).rejects.toMatchObject({ code: 'get_messages_failed' })
+    await expect((await client()).getMessages('100', { count: 2 })).rejects.toMatchObject({
+      code: 'get_messages_failed', cause: { message: 'message_history_page_limit', historyStage: 'MCHATLOGS', pagesRead: 50 },
+    })
     expect(mchat).toHaveBeenCalledTimes(50)
     expect(sync).not.toHaveBeenCalled()
   })
@@ -131,6 +133,49 @@ describe('recent history proof', () => {
     expect(sync).toHaveBeenCalledTimes(2)
   })
 
+  it('reads a recent suffix from a known anchor through either protocol', async () => {
+    const c = await client()
+    const rows = [log(703), log(701), log(703), log(700)]
+    mchat.mockResolvedValueOnce(packet({ chatLogs: rows, eof: true }))
+    expect((await c.getMessages('100', { count: 2, recentAfter: '699' })).map(m => m.log_id)).toEqual(['701', '703'])
+    info.mockResolvedValueOnce(packet({ chatInfo: { chatId: 100, lastLogId: 703 } }))
+    sync.mockResolvedValueOnce(packet({ chatLogs: rows, isOK: false }))
+    expect((await c.getMessages('100', { count: 2, recentAfter: '699' })).map(m => m.log_id)).toEqual(['701', '703'])
+    expect(mchat.mock.calls.map(call => String(call[1][0]))).toEqual(['699', '699'])
+    expect(sync.mock.calls.map(call => call.map(String))).toEqual([['100', '0', '699', '703']])
+  })
+
+  it('refuses an invalid or ambiguous recent position before any provider read', async () => {
+    const c = await client()
+    for (const options of [{ recentAfter: '0' }, { recentAfter: '18446744073709551616' },
+      { recentAfter: '2', from: '1' }, { recentAfter: '1', count: 0 }]) {
+      await expect(c.getMessages('100', options)).rejects.toThrow()
+    }
+    expect(mchat).not.toHaveBeenCalled()
+    expect(info).not.toHaveBeenCalled()
+    expect(sync).not.toHaveBeenCalled()
+  })
+
+  it('a short answered interval cannot hide older rows needed for recent N', async () => {
+    mchat.mockResolvedValueOnce(packet({ chatLogs: [log(10), log(11)], eof: true }))
+      .mockResolvedValueOnce(packet({ chatLogs: [log(8), log(9), log(10), log(11)], eof: true }))
+    const result = await (await client()).getMessages('100', { count: 3, recentAfter: '10' })
+    expect(result.map(m => m.log_id)).toEqual(['9', '10', '11'])
+    expect(mchat.mock.calls.map(call => String(call[1][0]))).toEqual(['10', '0'])
+  })
+
+  it('rejects a foreign anchored row or a sync row beyond the exact target without restarting', async () => {
+    const c = await client()
+    mchat.mockResolvedValueOnce(packet({ chatLogs: [log(4, 999)], eof: true }))
+    await expect(c.getMessages('100', { count: 1, recentAfter: '2' })).rejects.toMatchObject({ code: 'get_messages_failed' })
+    sync.mockResolvedValueOnce(packet({ chatLogs: [log(4)], isOK: true }))
+    await expect(c.getMessages('100', { count: 1, recentAfter: '2' })).rejects.toMatchObject({
+      cause: { message: 'message_history_invalid' },
+    })
+    expect(mchat.mock.calls.map(call => String(call[1][0]))).toEqual(['2', '2'])
+    expect(sync).toHaveBeenCalledTimes(1)
+  })
+
   it('rejects stalled SYNCMSG without further pages', async () => {
     sync.mockResolvedValueOnce(packet({ chatLogs: [log(1)], isOK: false }))
       .mockResolvedValueOnce(packet({ chatLogs: [log(1)], isOK: false }))
@@ -142,7 +187,9 @@ describe('recent history proof', () => {
     info.mockResolvedValueOnce(packet({ chatInfo: { chatId: 100, lastLogId: 1000 } }))
     let page = 0
     sync.mockImplementation(async () => packet({ chatLogs: [log(++page)], isOK: false }))
-    await expect((await client()).getMessages('100')).rejects.toMatchObject({ code: 'get_messages_failed' })
+    await expect((await client()).getMessages('100')).rejects.toMatchObject({
+      code: 'get_messages_failed', cause: { message: 'message_history_page_limit', historyStage: 'SYNCMSG', pagesRead: 50 },
+    })
     expect(sync).toHaveBeenCalledTimes(50)
   })
 

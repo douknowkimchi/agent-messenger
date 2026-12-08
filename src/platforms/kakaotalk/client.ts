@@ -2101,6 +2101,35 @@ export class KakaoTalkClient {
     }
   }
 
+  /** Read the first forward page after a verified watermark on the ready session. */
+  async getMessagePageReadOnlyOnce(
+    chatId: string,
+    options: { from: string; count?: number; signal?: AbortSignal },
+  ): Promise<KakaoMessagePage> {
+    const room = parseReadStateInput(chatId, 'chat')
+    const cursor = parseReadStateInput(options.from, 'log')
+    const count = options.count ?? 50
+    if (!Number.isInteger(count) || count < 1 || count > 100) {
+      throw new KakaoTalkError('Message page count must be an integer between 1 and 100', 'invalid_message_page_count')
+    }
+
+    const { session, check } = this.captureReadySession(options.signal, 'message_history_session_changed')
+    try {
+      const response = await session.getChatLogs([room], [cursor])
+      check()
+      assertLocoOk(response, 'MCHATLOGS')
+      const rows = validatedHistoryRows(response.body.chatLogs ?? [], chatId)
+      const page = buildMessagePage(rows, count, cursor.toUnsigned(), response.body.eof === true, chatId, this.nameCache)
+      if (!page.messages.length) {
+        throw new KakaoTalkError('Forward read did not prove a successor', 'message_history_unavailable')
+      }
+      return page
+    } catch (error) {
+      check()
+      throw wrapError(error, 'get_message_page_failed')
+    }
+  }
+
   /** Recent room opening only: MCHATLOGS, never a read-marking fallback.
    * Reuses the existing page/row owner. Four pages maximum on the captured
    * ready session; an incomplete suffix is unavailable, never an empty success.
@@ -3413,7 +3442,7 @@ export class KakaoTalkClient {
     const check = () => {
       signal?.throwIfAborted()
       if (!state || !session || this.closed || this.state !== state || this.state.session !== session) {
-        throw new KakaoTalkError('Open link session unavailable or replaced', code)
+        throw new KakaoTalkError('Ready session unavailable or replaced', code)
       }
     }
     check()

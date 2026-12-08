@@ -735,6 +735,99 @@ function readOnlyRecentFixture(mode: string) {
   return { client, calls, controller }
 }
 
+test('one-shot forward history preserves the first rows and the unsigned native cursor', async () => {
+  const f = historyFixture()
+  try {
+    const anchor = '9223372036854775809'
+    const first = '9223372036854775812'
+    const deletionNotice = '{"feedType":14,"logId":10}'
+    const deleted = { ...f.row(Long.fromString(first, true)), message: deletionNotice, type: 0 }
+    const rows = [f.row(LOG), f.row('9223372036854775807'), deleted, f.row(anchor), deleted, f.row('9223372036854775820')]
+    f.setMchat(async () => packet({ chatLogs: rows, eof: true }))
+    const page = await f.client.getMessagePageReadOnlyOnce('100', { from: anchor, count: 2 })
+    assert.deepEqual(page.messages.map(m => [m.log_id, m.type, m.message]), [
+      [first, 0, deletionNotice], ['9223372036854775820', 1, 'synthetic'],
+    ])
+    assert.equal(page.next_cursor, '9223372036854775820')
+    assert.equal(page.complete, false)
+    assert.deepEqual(f.calls.map(c => c.method), ['MCHATLOGS'])
+    const [rooms, cursors] = f.calls[0]!.args as [Long[], Long[]]
+    assert.deepEqual(rooms.map(id => id.toUnsigned().toString()), ['100'])
+    assert.deepEqual(cursors.map(id => id.toUnsigned().toString()), [anchor])
+    assert.equal(f.acquisitions(), 0)
+  } finally { f.client.close() }
+})
+
+test('one-shot forward history uses the default count and the protocol completion bit', async () => {
+  const f = historyFixture()
+  try {
+    const rows = Array.from({ length: 51 }, (_, index) => f.row(11 + index))
+    f.setMchat(async () => packet({ chatLogs: rows, eof: true }))
+    const truncated = await f.client.getMessagePageReadOnlyOnce('100', { from: '10' })
+    assert.equal(truncated.messages.length, 50)
+    assert.equal(truncated.next_cursor, '60')
+    assert.equal(truncated.complete, false)
+    const full = await f.client.getMessagePageReadOnlyOnce('100', { from: '10', count: 100 })
+    assert.equal(full.messages.length, 51)
+    assert.equal(full.next_cursor, '61')
+    assert.equal(full.complete, true)
+    f.setMchat(async () => packet({ chatLogs: [f.row(11)], eof: false }))
+    const prefix = await f.client.getMessagePageReadOnlyOnce('100', { from: '10' })
+    assert.equal(prefix.next_cursor, '11')
+    assert.equal(prefix.complete, false)
+    assert.deepEqual(f.calls.map(c => c.method), ['MCHATLOGS', 'MCHATLOGS', 'MCHATLOGS'])
+    assert.equal(f.acquisitions(), 0)
+  } finally { f.client.close() }
+})
+
+test('one-shot forward history refuses invalid input and pre-cancellation before dispatch', async () => {
+  const f = historyFixture()
+  try {
+    for (const id of ['0', '01', '18446744073709551616']) {
+      await assert.rejects(f.client.getMessagePageReadOnlyOnce(id, { from: '1' }), { code: 'invalid_chat_id' })
+      await assert.rejects(f.client.getMessagePageReadOnlyOnce('100', { from: id }), { code: 'invalid_log_id' })
+    }
+    for (const count of [0, 1.5, 101]) {
+      await assert.rejects(f.client.getMessagePageReadOnlyOnce('100', { from: '1', count }), { code: 'invalid_message_page_count' })
+    }
+    await assert.rejects(f.client.getMessagePageReadOnlyOnce('100', { from: '1', signal: AbortSignal.abort() }), { name: 'AbortError' })
+    f.client.close()
+    await assert.rejects(f.client.getMessagePageReadOnlyOnce('100', { from: '1' }), { code: 'message_history_session_changed' })
+    assert.deepEqual(f.calls, [])
+    assert.equal(f.acquisitions(), 0)
+  } finally { f.client.close() }
+})
+
+test('one-shot forward history rejects invalid or unproved pages without fallback', async () => {
+  const f = historyFixture()
+  try {
+    const cases = [
+      [packet({ chatLogs: [], eof: true }), 'message_history_unavailable'],
+      [packet({ chatLogs: [f.row(9), f.row(10)], eof: false }), 'message_history_unavailable'],
+      [packet({ chatLogs: [f.row(11), f.row(12, 200)] }), 'message_history_invalid'],
+      [packet({ chatLogs: [f.row(11), f.row(Number.MAX_SAFE_INTEGER + 1)] }), 'message_history_invalid'],
+      [packet({ status: -401, chatLogs: [f.row(11)] }), 'get_message_page_failed'],
+    ] as const
+    for (const [response, code] of cases) {
+      f.setMchat(async () => response)
+      await assert.rejects(f.client.getMessagePageReadOnlyOnce('100', { from: '10', count: 1 }), { code })
+    }
+    assert.deepEqual(f.calls.map(c => c.method), cases.map(() => 'MCHATLOGS'))
+    assert.equal(f.acquisitions(), 0)
+  } finally { f.client.close() }
+})
+
+for (const mode of ['loss', 'replace', 'same-state-replace', 'close', 'cancel']) {
+  test(`one-shot forward history ${mode} stops after its only packet`, async () => {
+    const f = readOnlyRecentFixture(mode)
+    try {
+      await assert.rejects(f.client.getMessagePageReadOnlyOnce('100', { from: '1', signal: f.controller.signal }),
+        mode === 'loss' ? { code: 'get_message_page_failed' } : mode === 'cancel' ? { name: 'AbortError' } : { code: 'message_history_session_changed' })
+      assert.deepEqual(f.calls, ['MCHATLOGS'])
+    } finally { f.client.close() }
+  })
+}
+
 test('read-only recent opening returns a proven suffix through one captured session', async () => {
   const f = readOnlyRecentFixture('complete')
   try {

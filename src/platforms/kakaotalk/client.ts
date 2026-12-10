@@ -1,3 +1,4 @@
+import { MembershipPushEvidence } from './membership-push-evidence'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -92,6 +93,8 @@ export type KakaoTalkResponseFailureKind = 'provider_rejection' | 'transient_or_
 export type KakaoTalkResponseStatusSource = 'packet' | 'body'
 /** The step a failed media send had reached. A fixed diagnostic, never provider or user data. */
 export type KakaoMediaSendPhase = MediaSendPhase
+
+type BoundMediaSession = { state: SessionState; current: () => boolean }
 
 export interface KakaoMediaSendOptions {
   /** Cancels the upload. A send cancelled after its registration request stays outcome-unknown. */
@@ -1359,6 +1362,7 @@ export class KakaoTalkClient {
   private state: SessionState | null = null
   private initPromise: Promise<SessionState> | null = null
   private closed = false
+  private readonly membershipPushes = new MembershipPushEvidence()
   private pushHandlers = new Set<KakaoPushHandler>()
   private sessionEventHandlers = new Set<KakaoSessionEventHandler>()
   private nameCache = new MemberNameCache()
@@ -1607,6 +1611,8 @@ export class KakaoTalkClient {
     // packet is discarded — we never want a not-yet-adopted or already-dead session
     // to reach subscribers and look "live".
     if (this.state?.session !== session) return
+
+    this.membershipPushes.observe(session, packet, positiveSignedInt64String)
 
     if (packet.method === 'KICKOUT') {
       this.emitSessionEvent({ type: 'kicked', reason: 'Session kicked — another device logged in' })
@@ -2910,6 +2916,25 @@ export class KakaoTalkClient {
     }
   }
 
+  // Captured before the first entry packet; held only by the entry owner.
+  captureEntryMedia(chatId: string) {
+    const state = this.state
+    if (!state || this.closed) return null
+    const members = this.membershipPushes.capture(state.session, chatId)
+    const receipt = state.session.captureReceiveContinuity()
+    const unchanged = () => !this.closed && this.state === state && receipt.unchanged() && members.unchanged()
+    const current = () => unchanged() && receipt.live()
+    return { unchanged, current, sendOnce: (kind: keyof typeof SINGLE_MEDIA | 'photos',
+      items: Array<{ data: Uint8Array; filename: string }>, guard: () => boolean) => {
+      const bound = { state, current: () => guard() === true && current() }
+      if (kind === 'photos') return this.sendPhotoGroup(chatId, items, {}, bound)
+      if (items.length !== 1 || !Object.hasOwn(SINGLE_MEDIA, kind)) {
+        throw new KakaoTalkError('Invalid bound media', 'media_not_dispatched')
+      }
+      return this.sendSingleMediaItem(chatId, items[0]!.data, items[0]!.filename, SINGLE_MEDIA[kind], {}, bound)
+    } }
+  }
+
   async sendPhoto(
     chatId: string,
     photo: Uint8Array | Buffer,
@@ -2953,6 +2978,13 @@ export class KakaoTalkClient {
     photos: Array<{ data: Uint8Array | Buffer; filename?: string }>,
     options: KakaoMediaSendOptions = {},
   ): Promise<KakaoSendResult> {
+    return this.sendPhotoGroup(chatId, photos, options)
+  }
+
+  private sendPhotoGroup(
+    chatId: string, photos: Array<{ data: Uint8Array | Buffer; filename?: string }>,
+    options: KakaoMediaSendOptions, bound?: BoundMediaSession,
+  ): Promise<KakaoSendResult> {
     if (photos.length < 2) {
       throw new KakaoTalkError(
         'sendMultiPhoto requires at least 2 photos; use sendPhoto for a single image',
@@ -2980,6 +3012,7 @@ export class KakaoTalkClient {
       (context, { parsedChatId, prepared }) =>
         // The answers are compared with the id as the provider writes it.
         sendMultiPhotoMedia(context, { chatId: longToString(parsedChatId), parsedChatId, photos: prepared }),
+      bound,
     )
   }
 
@@ -2989,6 +3022,7 @@ export class KakaoTalkClient {
     filename: string,
     kind: (typeof SINGLE_MEDIA)[keyof typeof SINGLE_MEDIA],
     options: KakaoMediaSendOptions,
+    bound?: BoundMediaSession,
   ): Promise<KakaoSendResult> {
     const { msgType } = kind
     return this.runMediaSend(
@@ -3011,6 +3045,7 @@ export class KakaoTalkClient {
         }
       },
       sendSingleMedia,
+      bound,
     )
   }
 
@@ -3035,6 +3070,7 @@ export class KakaoTalkClient {
     signal: AbortSignal = new AbortController().signal,
     prepare: () => Promise<Prepared>,
     send: (context: MediaSendContext, prepared: Prepared) => Promise<MediaSendOutcome>,
+    bound?: BoundMediaSession,
   ): Promise<KakaoSendResult> {
     const attempt: MediaSendAttempt = { phase: 'ship', registrationAttempted: false }
     const closed = new AbortController()
@@ -3049,7 +3085,8 @@ export class KakaoTalkClient {
       throwIfCancelled()
       const prepared = await prepare()
       throwIfCancelled()
-      const outcome = await this.executeWithReconnect(async ({ session }) => {
+      const execute = async ({ session }: SessionState) => {
+        if (bound && bound.current() !== true) throw new MediaStepError('ship', 'closed')
         // executeWithReconnect reruns this on a replacement session. After a
         // request that can create the message, nothing is dispatched again: a
         // second send could duplicate it, and its refusal would say nothing
@@ -3066,6 +3103,7 @@ export class KakaoTalkClient {
               positiveId: positiveSignedInt64String,
               signal,
               closed: closed.signal,
+              guard: bound?.current,
               attempt,
             },
             prepared,
@@ -3074,7 +3112,8 @@ export class KakaoTalkClient {
           failure = error
           throw error
         }
-      })
+      }
+      const outcome = bound ? await execute(bound.state) : await this.executeWithReconnect(execute)
       if (outcome.kind === 'sent') {
         return { success: true, status_code: 0, chat_id: chatId, log_id: outcome.logId, sent_at: outcome.sentAt }
       }

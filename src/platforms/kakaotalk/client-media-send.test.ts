@@ -1800,3 +1800,157 @@ test('multi-photo: one failed photo cancels the album before FORWARD and settles
     await media.close()
   }
 })
+
+function enteredSession(session: FakeSession, io: MediaIo = {}) {
+  const fixtureResult = fixture(session, io)
+  Object.assign(session, { captureReceiveContinuity: () => ({ unchanged: () => true, live: () => true }) })
+  const receive = (method: string, body: Record<string, unknown> = { chatLog: { chatId: Long.fromString(ROOM) } }) =>
+    (fixtureResult.client as unknown as { dispatchPush(s: FakeSession, p: LocoPacket): void })
+      .dispatchPush(session, { ...packet(body), method })
+  const entry = fixtureResult.client.captureEntryMedia(ROOM)!
+  assert.equal(entry.current(), true)
+  return { ...fixtureResult, entry, receive }
+}
+
+test('entered media refuses stale or non-boolean authority, including nested-room swaps, without acquisition', async () => {
+  const session = new FakeSession()
+  const f = enteredSession(session)
+  const items = [{ filename: 'file.bin', data: Buffer.from('test') }]
+  for (const invalid of [() => false, () => Promise.resolve(true), () => { throw Error('guard') }]) {
+    await rejects(f.entry.sendOnce('file', items, invalid as () => boolean), 'media_not_dispatched', 'ship')
+  }
+  f.receive('DELMEM')
+  f.receive('NEWMEM')
+  assert.equal(f.entry.unchanged(), false)
+  await rejects(f.entry.sendOnce('file', items, () => true), 'media_not_dispatched', 'ship')
+  const next = f.client.captureEntryMedia(ROOM)!
+  f.receive('DELMEM', {})
+  assert.equal(next.unchanged(), false)
+  assert.equal(f.acquisitions(), 0)
+  assert.deepEqual(session.calls, [])
+})
+
+test('entered media on a replacement during SHIP never writes the trailer POST', async () => {
+  const media = await FakeMediaServer.start()
+  try {
+    const session = new FakeSession({ SHIP: () => { f.replaceSession(new FakeSession()); return ticketReply(media.port) } })
+    const f = enteredSession(session, { createConnection: media.createConnection })
+    await rejects(f.entry.sendOnce('file', [{ filename: 'file.bin', data: Buffer.from('data') }], () => true),
+      'media_not_dispatched', ['connect', 'post', 'ship'])
+    assert.equal(media.uploads.filter(upload => upload.post).length, 0)
+    assert.equal(f.acquisitions(), 0)
+  } finally { await media.close() }
+})
+
+test('entered file and album reject invalidation after upload before registration', async () => {
+  const http = await FakeHttp.start()
+  const media = await FakeMediaServer.start()
+  try {
+    const file = new FakeSession({ SHIP: redirect, WRITEMEDIA: () => written() })
+    const f = enteredSession(file, { fetch: http.fetch })
+    await rejects(f.entry.sendOnce('file', [{ filename: 'file.bin', data: Buffer.from('test') }],
+      () => !http.paths().some(path => path.startsWith('/offset-up/'))), 'media_not_dispatched', ['write', 'upload'])
+    assert.equal(file.count('WRITEMEDIA'), 0)
+    assert.equal(f.acquisitions(), 0)
+    const album = new FakeSession({ MSHIP: () => tickets([media.port, media.port]) })
+    const g = enteredSession(album, { createConnection: media.createConnection })
+    await rejects(g.entry.sendOnce('photos', photos(), () => media.uploads.filter(item => item.post).length < 2),
+      'media_not_dispatched', ['write', 'upload', 'complete', 'post'])
+    assert.equal(album.count('FORWARD'), 0)
+    assert.equal(g.acquisitions(), 0)
+  } finally {
+    await http.close()
+    await media.close()
+  }
+})
+
+test('entered registration response loss is ambiguous and never acquires another session', async () => {
+  const http = await FakeHttp.start()
+  const trailer = await FakeMediaServer.start({ complete: null })
+  const album = await FakeMediaServer.start()
+  const items = [{ filename: 'file.bin', data: Buffer.from('test') }]
+  try {
+    const post = enteredSession(new FakeSession({ SHIP: () => ticketReply(trailer.port) }), { createConnection: trailer.createConnection })
+    await rejects(post.entry.sendOnce('file', items, () => true), 'send_file_failed', 'complete')
+    assert.equal(trailer.uploads.filter(item => item.post).length, 1)
+    assert.equal(post.acquisitions(), 0)
+    const writer = new FakeSession({ SHIP: redirect, WRITEMEDIA: closedPacket })
+    const file = enteredSession(writer, { fetch: http.fetch })
+    await rejects(file.entry.sendOnce('file', items, () => true), 'send_file_failed', 'write')
+    assert.equal(writer.count('WRITEMEDIA'), 1)
+    assert.equal(file.acquisitions(), 0)
+    const forward = new FakeSession({ MSHIP: () => tickets([album.port, album.port]), FORWARD: closedPacket })
+    const group = enteredSession(forward, { createConnection: album.createConnection })
+    await rejects(group.entry.sendOnce('photos', photos(), () => true), 'send_multi_photo_failed', 'write')
+    assert.equal(forward.count('FORWARD'), 1)
+    assert.equal(group.acquisitions(), 0)
+  } finally {
+    await http.close()
+    await trailer.close()
+    await album.close()
+  }
+})
+
+
+test('a quiet room can send one entered attachment immediately on first entry and after restart', async () => {
+  const http = await FakeHttp.start()
+  try {
+    for (let restart = 0; restart < 2; restart++) {
+      const session = new FakeSession({ SHIP: redirect, WRITEMEDIA: () => written() })
+      const f = enteredSession(session, { fetch: http.fetch })
+      const result = await f.entry.sendOnce('file', [{ filename: 'file.bin', data: Buffer.from('test') }], () => true)
+      assert.equal(result.success, true)
+      assert.equal(session.count('WRITEMEDIA'), 1)
+      assert.equal(f.acquisitions(), 0)
+    }
+  } finally { await http.close() }
+})
+
+
+test('entered trailer and album veto the actual POST boundary after a successful media connection', async () => {
+  for (const kind of ['file', 'photos'] as const) {
+    const media = await FakeMediaServer.start()
+    try {
+      let connected = false
+      const createConnection = () => {
+        const connection = media.createConnection()
+        const connect = connection.connectSecure.bind(connection)
+        connection.connectSecure = async (host: string, port: number) => {
+          await connect(host, port)
+          connected = true
+        }
+        return connection
+      }
+      const session = new FakeSession({
+        SHIP: () => ticketReply(media.port),
+        MSHIP: () => tickets([media.port, media.port]),
+      })
+      const f = enteredSession(session, { createConnection })
+      const items = kind === 'file' ? [{ filename: 'file.bin', data: Buffer.from('test') }] : photos()
+      await rejects(f.entry.sendOnce(kind, items, () => !connected), 'media_not_dispatched', kind === 'file' ? 'ship' : 'connect')
+      assert.equal(connected, true)
+      assert.equal(media.uploads.filter(upload => upload.post).length, 0)
+      assert.equal(session.count('FORWARD'), 0)
+      assert.equal(f.acquisitions(), 0)
+    } finally { await media.close() }
+  }
+})
+
+test('a membership change after trailer POST keeps awaiting its one confirmed registration', async () => {
+  let changed = false
+  let receive: (() => void) | undefined
+  const media = await FakeMediaServer.start({ onFileBytes: () => {
+    if (!changed) { changed = true; receive?.() }
+  } })
+  try {
+    const session = new FakeSession({ SHIP: () => ticketReply(media.port) })
+    const f = enteredSession(session, { createConnection: media.createConnection })
+    receive = () => f.receive('DELMEM')
+    const result = await f.entry.sendOnce('file', [{ filename: 'file.bin', data: Buffer.from('test') }], () => true)
+    assert.equal(changed, true)
+    assert.equal(f.entry.current(), false)
+    assert.equal(result.success, true)
+    assert.equal(media.uploads.filter(upload => upload.post).length, 1)
+    assert.equal(f.acquisitions(), 0)
+  } finally { await media.close() }
+})

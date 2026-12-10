@@ -14,7 +14,7 @@ import {
   PROTOCOL_VERSION,
   getLocoDeviceConfig,
 } from './config'
-import { LocoConnection } from './connection'
+import { DEFAULT_SEND_TIMEOUT_MS, LocoConnection } from './connection'
 import { validateLoginListResponse } from './login-response'
 import type { BookingResponse, CheckinResponse, LoginListResponse, LocoPacket, SyncState } from './types'
 
@@ -93,6 +93,7 @@ export const OPEN_LINK_SYNC_METHOD = 'SYNCLINK'
 
 export class LocoSession {
   private connection: LocoConnection | null = null
+  private pingGap = 0
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private pushHandler: ((packet: LocoPacket) => void) | null = null
   private closeHandler: (() => void) | null = null
@@ -466,9 +467,31 @@ export class LocoSession {
     }
   }
 
+  captureReceiveContinuity() {
+    const connection = this.connection
+    const gap = connection?.receiveGap
+    const pingGap = this.pingGap
+    const unchanged = () => connection !== null && this.connection === connection &&
+      connection.receiveGap === gap && this.pingGap === pingGap
+    // Entry replies establish liveness immediately, including after restart.
+    // A pending PING remains within the existing heartbeat + request deadline.
+    return { unchanged, live: () => connection !== null && unchanged() && connection.lastReceivedAt !== null &&
+      performance.now() - connection.lastReceivedAt <= PING_INTERVAL_MS + DEFAULT_SEND_TIMEOUT_MS }
+  }
+
   private startPing(): void {
     this.pingTimer = setInterval(() => {
-      this.connection?.sendPacket('PING', {}).catch(() => {})
+      const connection = this.connection
+      if (!connection) return
+      void connection.sendPacket('PING', {}).then(packet => {
+        if (this.connection !== connection) return
+        if (packet.method !== 'PING' || packet.statusCode !== 0 ||
+            (packet.body.status !== undefined && packet.body.status !== 0)) this.pingGap++
+      }, () => {
+        if (this.connection === connection) {
+          this.pingGap++
+        }
+      })
     }, PING_INTERVAL_MS)
   }
 

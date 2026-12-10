@@ -7,11 +7,13 @@ import { LocoCrypto } from './crypto'
 import { decodePacket, encodePacket } from './packet'
 import type { LocoPacket } from './types'
 
-const DEFAULT_SEND_TIMEOUT_MS = 15_000
+export const DEFAULT_SEND_TIMEOUT_MS = 15_000
 
 export class LocoConnection {
   private socket: Socket | null = null
   private crypto: LocoCrypto | null = null
+  receiveGap = 0
+  lastReceivedAt: number | null = null
   private buffer = Buffer.alloc(0)
   private decryptedBuffer = Buffer.alloc(0)
   private packetIdCounter = 0
@@ -120,6 +122,8 @@ export class LocoConnection {
   }
 
   close(): void {
+    this.receiveGap++
+    this.lastReceivedAt = null
     this.socket?.destroy()
     this.socket = null
     this.timedOutIds.clear()
@@ -137,7 +141,12 @@ export class LocoConnection {
 
   private onData(chunk: Buffer): void {
     this.buffer = Buffer.concat([this.buffer, chunk])
-    this.processBuffer()
+    try {
+      this.processBuffer()
+    } catch (error) {
+      this.receiveGap++
+      throw error
+    }
   }
 
   private processBuffer(): void {
@@ -156,6 +165,7 @@ export class LocoConnection {
         try {
           decrypted = this.crypto.decrypt(encryptedBody)
         } catch (err) {
+          this.receiveGap++
           debug(`[loco] decrypt failed: ${(err as Error).message}`)
           continue
         }
@@ -178,6 +188,7 @@ export class LocoConnection {
   }
 
   private dispatchPacket(packet: LocoPacket): void {
+    this.lastReceivedAt = performance.now()
     if (this.timedOutIds.delete(packet.packetId)) return
 
     const entry = this.pendingResolvers.get(packet.packetId)
@@ -191,6 +202,8 @@ export class LocoConnection {
   }
 
   private handleClose(): void {
+    this.lastReceivedAt = null
+    this.receiveGap++
     for (const entry of this.pendingResolvers.values()) {
       clearTimeout(entry.timer)
       entry.resolve({ packetId: 0, statusCode: -1, method: '', bodyType: 0, body: { error: 'connection closed' } })

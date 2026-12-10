@@ -76,6 +76,7 @@ export interface MediaSendContext {
   /** The caller's cancellation. */
   signal: AbortSignal
   /** Aborted when the client is closed. */
+  guard?: () => boolean
   closed: AbortSignal
   attempt: MediaSendAttempt
 }
@@ -113,6 +114,7 @@ function refusedOrThrow(error: unknown): MediaSendOutcome {
 }
 
 function throwIfAborted(context: MediaSendContext): void {
+  if (context.guard && context.guard() !== true) throw new MediaStepError(context.attempt.phase, 'closed')
   if (context.signal.aborted) throw new MediaStepError(context.attempt.phase, 'aborted')
 }
 
@@ -245,6 +247,7 @@ export async function sendSingleMedia(context: MediaSendContext, item: SingleMed
       // follow the POST alone when it already holds every byte. The outcome
       // is open from the POST on.
       onPostDispatch: () => {
+        throwIfAborted(context)
         attempt.registrationAttempted = true
       },
     })
@@ -371,6 +374,7 @@ export async function sendMultiPhotoMedia(
           height: p.dim.height,
           deviceType: context.deviceType,
           signal: siblings.signal,
+          onPostDispatch: () => throwIfAborted(context),
           createConnection: context.io.createConnection,
           timing: context.io.trailerTiming,
         }).catch((error: unknown) => {

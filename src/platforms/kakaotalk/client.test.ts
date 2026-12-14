@@ -1272,6 +1272,33 @@ describe('KakaoTalkClient', () => {
   })
 
   describe('getChat', () => {
+    it('reports only explicit active evidence on the requested exact detail without another request', async () => {
+      const client = await new KakaoTalkClient().login({ oauthToken: 'token', userId: 'user1', deviceUuid: 'device1' })
+      try {
+        const packet = (fields: Record<string, unknown>) => {
+          const value = memberChannelInfo(88)
+          Object.assign(value.body.chatInfo, { type: 'MultiChat', newMessageCount: 0, chatMetas: [] }, fields)
+          return value
+        }
+        mockGetChannelInfo.mockResolvedValue(packet({ left: false }))
+        expect(await client.getChat('100')).not.toHaveProperty('explicit_active')
+        expect(await client.getChatOnce('100')).not.toHaveProperty('explicit_active')
+        for (const fields of [{ left: false }, {}, { left: 0 }, { left: null }, { left: 'false' }]) {
+          mockGetChannelInfo.mockResolvedValue(packet(fields))
+          expect((await client.getChat('100', { observeActive: true })).explicit_active).toBe(fields.left === false)
+          expect((await client.getChatOnce('100', { observeActive: true })).explicit_active).toBe(fields.left === false)
+        }
+        for (const fields of [{ left: true }, { left: false, chatId: makeLong(101) }]) {
+          mockGetChannelInfo.mockResolvedValue(packet(fields))
+          await expect(client.getChat('100', { observeActive: true })).rejects.toBeInstanceOf(KakaoTalkError)
+        }
+        expect(mockGetChannelInfo).toHaveBeenCalledTimes(14)
+        expect(mockGetAllMembers).not.toHaveBeenCalled()
+      } finally {
+        client.close()
+      }
+    })
+
     it('names a two-person chat with a type-15 meta a Team Chat (group) and one without it not a team', async () => {
       const chatInfo = (metas: unknown[]) => ({
         statusCode: 0,

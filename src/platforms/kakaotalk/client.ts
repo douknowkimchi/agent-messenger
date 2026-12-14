@@ -1850,7 +1850,7 @@ export class KakaoTalkClient {
    * strings, including DirectChat, MultiChat, PlusChat, MemoChat, OM, and OD;
    * unknown non-empty strings are preserved for forward compatibility.
    */
-  async getChatOnce(chatId: string, options: { signal?: AbortSignal } = {}): Promise<KakaoChat> {
+  async getChatOnce(chatId: string, options: { signal?: AbortSignal; observeActive?: boolean } = {}): Promise<KakaoChat> {
     const cid = parseChatId(chatId), state = this.state, session = state?.session
     const check = () => {
       options.signal?.throwIfAborted()
@@ -1859,7 +1859,7 @@ export class KakaoTalkClient {
       }
     }
     check()
-    const result = await this.getChatOnSession(session!, cid, longToString(cid), check)
+    const result = await this.getChatOnSession(session!, cid, longToString(cid), check, options.observeActive)
     check()
     return result
   }
@@ -1926,13 +1926,13 @@ export class KakaoTalkClient {
     }
   }
 
-  async getChat(chatId: string): Promise<KakaoChat> {
+  async getChat(chatId: string, options: { observeActive?: boolean } = {}): Promise<KakaoChat> {
     const parsedChatId = parseChatId(chatId)
     const normalizedChatId = longToString(parsedChatId)
-    return this.executeWithReconnect(({ session }) => this.getChatOnSession(session, parsedChatId, normalizedChatId))
+    return this.executeWithReconnect(({ session }) => this.getChatOnSession(session, parsedChatId, normalizedChatId, undefined, options.observeActive))
   }
 
-  private async getChatOnSession(session: LocoSession, parsedChatId: Long, normalizedChatId: string, check?: () => void): Promise<KakaoChat> {
+  private async getChatOnSession(session: LocoSession, parsedChatId: Long, normalizedChatId: string, check?: () => void, observeActive = false): Promise<KakaoChat> {
     check?.()
     try {
       const response = await session.getChannelInfo(parsedChatId)
@@ -1973,7 +1973,12 @@ export class KakaoTalkClient {
         }
       }
 
-      return formatChat(chat, title, this.nameCache, team)
+      const result = formatChat(chat, title, this.nameCache, team)
+      if (observeActive === true) {
+        const info = (body as ChannelInfoResponse).chatInfo
+        result.explicit_active = info?.left === false && readStateId(info.chatId) === normalizedChatId
+      }
+      return result
     } catch (error) {
       throw wrapError(error, 'get_chat_failed', {
         classifyResponseFailure: true,

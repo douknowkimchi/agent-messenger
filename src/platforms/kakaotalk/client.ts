@@ -967,6 +967,28 @@ function assertLocoOk(response: LocoPacket, command: string): void {
   }
 }
 
+function writeResult(response: LocoPacket, chatId: string) {
+  if (!Number.isSafeInteger(response.statusCode) ||
+      (response.body?.status !== undefined && !Number.isSafeInteger(response.body.status))) {
+    throw new Error('WRITE acknowledgement status invalid')
+  }
+  try {
+    assertLocoOk(response, 'WRITE')
+  } catch (error) {
+    if (error instanceof LocoResponseError && error.responseFailureKind === 'provider_rejection' &&
+        error.serverStatus !== undefined) {
+      return { success: false as const, status_code: error.serverStatus }
+    }
+    throw error
+  }
+  const logId = positiveSignedInt64String(response.body.logId)
+  if (logId === null || (response.body.chatId !== undefined &&
+      positiveSignedInt64String(response.body.chatId) !== chatId)) {
+    throw new Error('WRITE acknowledgement identity invalid')
+  }
+  return { success: true as const, status_code: 0, chat_id: chatId, log_id: logId }
+}
+
 // Inverse only of node-kakao 8512e469 OpenUploadApiClient's three link-image
 // URL builders. No arbitrary display URL, upload, decoding or guessed default.
 function nicknameProfile(record: Record<string, unknown>, nickname: unknown) {
@@ -2797,27 +2819,20 @@ export class KakaoTalkClient {
   }
 
   async sendMessage(chatId: string, text: string, options?: { replyTo?: KakaoReplyTarget }): Promise<KakaoSendResult> {
-    return this.executeWithReconnect(async ({ session }) => {
-      try {
-        const response = options?.replyTo
-          ? await session.sendReply(
-              parseLong(chatId),
-              text,
-              buildReplyExtra(options.replyTo) as unknown as Record<string, unknown>,
-            )
-          : await session.sendMessage(parseLong(chatId), text)
-
-        return {
-          success: response.statusCode === 0,
-          status_code: response.statusCode,
-          chat_id: chatId,
-          log_id: longToString(response.body.logId),
-          sent_at: response.body.sendAt as number,
-        }
-      } catch (error) {
-        throw wrapError(error, 'send_message_failed')
-      }
-    })
+    const target = parsePositiveSignedInt64(chatId, 'chat')
+    // Acquire once before WRITE. Losing the acknowledgement must never replay the message on a replacement.
+    const { session } = await this.ensureSession()
+    try {
+      const response = options?.replyTo
+        ? await session.sendReply(target, text, buildReplyExtra(options.replyTo) as unknown as Record<string, unknown>)
+        : await session.sendMessage(target, text)
+      const result = writeResult(response, chatId)
+      return result.success
+        ? { ...result, sent_at: response.body.sendAt as number }
+        : { ...result, chat_id: chatId, log_id: '0', sent_at: 0 }
+    } catch (error) {
+      throw wrapError(error, 'send_message_failed', { classifyResponseFailure: true })
+    }
   }
 
   /** One plain WRITE on the already connected session. Never acquire or replay on a replacement. */
@@ -2827,22 +2842,8 @@ export class KakaoTalkClient {
       throw new KakaoTalkError('No prepared session for WRITE', 'send_session_not_ready')
     }
     try {
-      const response = await this.state.session.sendMessage(target, text)
-      if (!Number.isSafeInteger(response.statusCode) ||
-          (response.body?.status !== undefined && !Number.isSafeInteger(response.body.status))) {
-        throw new Error('WRITE acknowledgement status invalid')
-      }
-      assertLocoOk(response, 'WRITE')
-      const logId = positiveSignedInt64String(response.body.logId)
-      if (logId === null || (response.body.chatId !== undefined &&
-          positiveSignedInt64String(response.body.chatId) !== chatId)) {
-        throw new Error('WRITE acknowledgement identity invalid')
-      }
-      return { success: true, status_code: 0, chat_id: chatId, log_id: logId }
+      return writeResult(await this.state.session.sendMessage(target, text), chatId)
     } catch (error) {
-      if (error instanceof LocoResponseError && error.responseFailureKind === 'provider_rejection') {
-        return { success: false, status_code: error.serverStatus }
-      }
       throw wrapError(error, 'send_message_failed', { classifyResponseFailure: true })
     }
   }

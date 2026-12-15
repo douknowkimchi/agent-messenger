@@ -2788,6 +2788,84 @@ describe('KakaoTalkClient', () => {
   })
 
   describe('sendMessage', () => {
+    for (const reply of [false, true]) {
+      const mode = reply ? 'reply' : 'plain text'
+      const write = reply ? mockSendReply : mockSendMessage
+      const options = reply ? { replyTo: { log_id: '42', author_id: 7, message: 'original', type: 1 } } : undefined
+
+      it(`${mode} rejects a body refusal even with a successful header and a positive log id`, async () => {
+        const client = await new KakaoTalkClient().login({ oauthToken: 'token', userId: '1', deviceUuid: 'device1' })
+        try {
+          write.mockResolvedValueOnce({ statusCode: 0, body: { status: -203, logId: makeLong(42), sendAt: 1 } })
+          await expect(client.sendMessage('100', 'synthetic', options)).resolves.toEqual({
+            success: false, status_code: -203, chat_id: '100', log_id: '0', sent_at: 0,
+          })
+          expect(write).toHaveBeenCalledTimes(1)
+        } finally {
+          client.close()
+        }
+      })
+
+      for (const [label, response] of [
+        ['another room', { statusCode: 0, body: { chatId: makeLong(101), logId: makeLong(42) } }],
+        ['zero log id', { statusCode: 0, body: { logId: makeLong(0) } }],
+        ['non-integer status', { statusCode: 0, body: { status: '0', logId: makeLong(42) } }],
+        ['lost response', { statusCode: -1, body: { error: 'connection closed' } }],
+      ] as const) {
+        it(`${mode} treats ${label} as unknown without replay`, async () => {
+          const client = await new KakaoTalkClient().login({ oauthToken: 'token', userId: '1', deviceUuid: 'device1' })
+          try {
+            write.mockResolvedValueOnce(response)
+            await expect(client.sendMessage('100', 'synthetic', options)).rejects.toMatchObject({
+              code: 'send_message_failed', responseFailureKind: 'transient_or_unknown',
+            })
+            expect(write).toHaveBeenCalledTimes(1)
+            expect(mockLogin).toHaveBeenCalledTimes(1)
+          } finally {
+            client.close()
+          }
+        })
+      }
+
+      it(`${mode} never replays after the session closes during WRITE`, async () => {
+        const client = await new KakaoTalkClient().login({ oauthToken: 'token', userId: '1', deviceUuid: 'device1' })
+        try {
+          write.mockImplementationOnce(async () => {
+            mockOnClose.mock.calls.at(-1)![0]()
+            throw new Error('Synthetic disconnect after WRITE')
+          })
+          await expect(client.sendMessage('100', 'synthetic', options)).rejects.toMatchObject({ code: 'send_message_failed' })
+          expect(write).toHaveBeenCalledTimes(1)
+          expect(mockLogin).toHaveBeenCalledTimes(1)
+        } finally {
+          client.close()
+        }
+      })
+    }
+
+    it('keeps a 64-bit room and log id exact and checks the room before dispatch', async () => {
+      const client = await new KakaoTalkClient().login({ oauthToken: 'token', userId: '1', deviceUuid: 'device1' })
+      try {
+        await expect(client.sendMessage('18446744073709551716', 'synthetic')).rejects.toMatchObject({
+          code: 'invalid_chat_id',
+        })
+        expect(mockSendMessage).not.toHaveBeenCalled()
+        const room = '9223372036854775807'
+        const log = '9007199254740993'
+        mockSendMessage.mockResolvedValueOnce({
+          statusCode: 0,
+          body: { status: 0, chatId: Long.fromString(room), logId: Long.fromString(log), sendAt: 1700000099 },
+        })
+        await expect(client.sendMessage(room, 'synthetic')).resolves.toEqual({
+          success: true, status_code: 0, chat_id: room, log_id: log, sent_at: 1700000099,
+        })
+        expect(mockSendMessage).toHaveBeenCalledTimes(1)
+        expect((mockSendMessage.mock.calls[0][0] as Long).toString()).toBe(room)
+      } finally {
+        client.close()
+      }
+    })
+
     it('returns send result on success', async () => {
       mockSendMessage.mockResolvedValueOnce({
         statusCode: 0,

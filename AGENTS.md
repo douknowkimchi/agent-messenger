@@ -103,3 +103,8 @@ Every `kakaotalk_event` carries the LOCO packet method as `type`. A push body wi
 ## Message reactions (one change, members)
 
 `protocol/bubble-reactions.ts` (from frrad/mooo `internal/protocol/reactions`, MIT) makes the two talk-pilsner requests of a direct or normal group chat: `KakaoTalkClient.setBubbleReactionOnce(chatId, logId, kind)` (kind 0 cancels, 1-6 sets) sends exactly one POST and never retries; its outcome is `not_sent`, `accepted`, `rejected` (an answered refusal whose effect is still unconfirmed) or `unknown`. `getBubbleReactionMembers(chatId, logId)` reads the current members of each general kind once; ids and the revision are exact decimal strings and any malformed kind fails the whole answer. Both use the account's existing REST headers, no LOCO session and no redirect, and refuse on a closed client. No link id is sent: open chats and mini reactions are not supported. A caller that needs a change applied at most once across restarts must reserve it durably before calling.
+
+
+## 일반 글·답장 송신 결과
+
+sendMessage와 sendReply는 최초 한 번 ensureSession으로 세션을 준비한 뒤 WRITE를 한 번만 호출하며, 응답 유실 후 재연결하거나 재전송하지 않습니다. sendTextOnce와 같은 writeResult 판정으로 응답 상태, 요청과 응답의 방 ID 일치, 양의 signed int64 메시지 ID를 검증합니다. 명시적인 제공자 거절은 success:false를 반환하며, 결과가 불확실한 응답은 예외로 남깁니다. 입력 방 ID도 세션 준비 전에 정규화된 양의 signed int64 형식인지 검사합니다. 호출 전 권한과 재시작을 넘는 중복 송신 방지는 기존 Bridge owner가 담당합니다.

@@ -1148,6 +1148,34 @@ test('redirect: a video waits for ready (5, then 1) before its WRITEMEDIA', asyn
   }
 })
 
+function photoUpload() {
+  return FakeHttp.start({
+    ticket: { resource: 'synthetic/bucket/object/server-file.png' },
+    chunk: () => ({
+      json: { msg: 'ok', info: [{ filename: 'server-file.png', length: 2048, content_type: 'image' }] },
+    }),
+  })
+}
+
+for (const [label, reply, status] of [
+  ['body refusal beside a log id', () => written({ status: -203 }), -203],
+  ['other room', () => written({ chatId: Long.fromString('5') }), null],
+  ['closed connection', closedPacket, null],
+] as const) {
+  test(`redirect: photo WRITEMEDIA remains unknown after ${label}`, async () => {
+    const http = await photoUpload()
+    try {
+      const session = new FakeSession({ SHIP: redirect, WRITEMEDIA: reply })
+      const f = fixture(session, { fetch: http.fetch })
+      await rejects(f.client.sendPhoto(ROOM, png(640, 480, 2048), 'photo.png'), 'send_photo_failed', 'write', status)
+      assert.equal(session.count('WRITEMEDIA'), 1)
+      assert.equal(http.chunks.length, 1)
+    } finally {
+      await http.close()
+    }
+  })
+}
+
 test('redirect: a photo is prepared as an image and written with its dimensions', async () => {
   // A photo whose stored file the final acknowledgement does not identify
   // (here it names another file) is never written.
@@ -1161,12 +1189,7 @@ test('redirect: a photo is prepared as an image and written with its dimensions'
     await unconfirmed.close()
   }
 
-  const confirmed = await FakeHttp.start({
-    ticket: { resource: 'synthetic/bucket/object/server-file.png' },
-    chunk: () => ({
-      json: { msg: 'ok', info: [{ filename: 'server-file.png', length: 2048, content_type: 'image' }] },
-    }),
-  })
+  const confirmed = await photoUpload()
   try {
     const session = new FakeSession({ SHIP: redirect, WRITEMEDIA: () => written() })
     const f = fixture(session, { fetch: confirmed.fetch })

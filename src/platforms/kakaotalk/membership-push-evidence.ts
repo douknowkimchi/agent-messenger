@@ -23,11 +23,18 @@ export class MembershipPushEvidence {
       this.rooms.clear()
       return
     }
-    this.rooms.delete(room)
     if (packet.method === 'LEFT') {
+      this.rooms.delete(room)
       this.gap++
       return
     }
+    this.retire(session, room)
+  }
+
+  // A negative same-room observation retires prior receipts on that session only.
+  retire(session: object, room: string): void {
+    if (session !== this.session) return
+    this.rooms.delete(room)
     this.rooms.set(room, {})
     if (this.rooms.size > 1024) {
       this.gap++

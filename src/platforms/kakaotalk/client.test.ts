@@ -49,6 +49,7 @@ mock.module('./protocol/session', () => ({
     close = mockClose
     onClose = mockOnClose
     onPush = mockOnPush
+    captureReceiveContinuity = () => ({ live: () => true, unchanged: () => true })
   },
 }))
 
@@ -1283,16 +1284,22 @@ describe('KakaoTalkClient', () => {
         mockGetChannelInfo.mockResolvedValue(packet({ left: false }))
         expect(await client.getChat('100')).not.toHaveProperty('explicit_active')
         expect(await client.getChatOnce('100')).not.toHaveProperty('explicit_active')
-        for (const fields of [{ left: false }, {}, { left: 0 }, { left: null }, { left: 'false' }]) {
+        for (const fields of [{ left: false }, {}]) {
           mockGetChannelInfo.mockResolvedValue(packet(fields))
           expect((await client.getChat('100', { observeActive: true })).explicit_active).toBe(fields.left === false)
           expect((await client.getChatOnce('100', { observeActive: true })).explicit_active).toBe(fields.left === false)
         }
-        for (const fields of [{ left: true }, { left: false, chatId: makeLong(101) }]) {
+        for (const fields of [{ left: true }, { left: 0 }, { left: null }, { left: 'false' }, { left: false, chatId: makeLong(101) }]) {
           mockGetChannelInfo.mockResolvedValue(packet(fields))
-          await expect(client.getChat('100', { observeActive: true })).rejects.toBeInstanceOf(KakaoTalkError)
+          const failure = { code: 'get_chat_failed', getChatFailureReason: 'chat_info_not_current' }
+          await expect(client.getChat('100', { observeActive: true })).rejects.toMatchObject(failure)
+          await expect(client.getChatOnce('100', { observeActive: true })).rejects.toMatchObject(failure)
         }
-        expect(mockGetChannelInfo).toHaveBeenCalledTimes(14)
+        mockGetChannelInfo.mockResolvedValue({ statusCode: 0, body: {} })
+        await expect(client.getChatOnce('100', { observeActive: true })).rejects.toMatchObject({
+          getChatFailureReason: 'chat_info_absent',
+        })
+        expect(mockGetChannelInfo).toHaveBeenCalledTimes(17)
         expect(mockGetAllMembers).not.toHaveBeenCalled()
       } finally {
         client.close()
@@ -3504,6 +3511,36 @@ describe('KakaoTalkClient', () => {
     function member(id: number) {
       return { userId: makeLong(id), nickName: `Member ${id}` }
     }
+    for (const entry of [true, false]) {
+      for (const leftFirst of [true, false]) {
+        it(`rejects a left room ${leftFirst ? 'before' : 'after'} ${entry ? 'CHATONROOM' : 'GETMEM'} and retires only its receipt`, async () => {
+          const client = await connected()
+          try {
+            const rows = [member(1), member(2)]
+            const receipt = client.captureEntryMedia('100')!
+            const other = client.captureEntryMedia('101')!
+            const answer = (left: boolean) => {
+              const packet = memberChannelInfo(2, rows)
+              Object.assign(packet.body.chatInfo, { left })
+              return packet
+            }
+            mockGetChannelInfo.mockResolvedValueOnce(answer(leftFirst)).mockResolvedValueOnce(answer(!leftFirst))
+            mockEnterRoom.mockResolvedValue({ statusCode: 0, body: { c: makeLong(100), m: rows } })
+            mockGetAllMembers.mockResolvedValue({ statusCode: 0, body: { members: rows } })
+            const read = entry ? client.enterRoomMemberSnapshot('100') : client.getMemberSnapshotOnce('100')
+            await expect(read).rejects.toMatchObject({ code: 'get_member_snapshot_failed' })
+            expect(receipt.current()).toBe(false)
+            expect(other.current()).toBe(true)
+            expect(mockGetChannelInfo).toHaveBeenCalledTimes(leftFirst ? 1 : 2)
+            expect(mockEnterRoom).toHaveBeenCalledTimes(entry && !leftFirst ? 1 : 0)
+            expect(mockGetAllMembers).toHaveBeenCalledTimes(!entry && !leftFirst ? 1 : 0)
+            expect(mockMarkRead).not.toHaveBeenCalled()
+          } finally {
+            client.close()
+          }
+        })
+      }
+    }
     it('reads 112 members with one entry and two bounded MEMBER batches', async () => {
       const client = await connected()
       const rows = Array.from({ length: 112 }, (_, i) => member(i + 1))
@@ -3961,6 +3998,22 @@ describe('KakaoTalkClient', () => {
         return caught as KakaoTalkError
       }
 
+      it('drops stopped entry progress if CHATINFO now says left', async () => {
+        const client = await connected()
+        try {
+          const { memberEntryProgress: progress } = await stopped(client, 2)
+          expect(progress?.received).toBe(100)
+          const packet = memberChannelInfo(1117, display)
+          Object.assign(packet.body.chatInfo, { left: true })
+          mockGetChannelInfo.mockResolvedValueOnce(packet)
+          const result = client.enterRoomMemberSnapshot('100', { progress })
+          await expect(result).rejects.toMatchObject({ code: 'get_member_snapshot_failed', memberEntryProgress: undefined })
+          expect(mockGetMembersByIds).toHaveBeenCalledTimes(2)
+          expect(mockEnterRoom).toHaveBeenCalledTimes(1)
+        } finally {
+          client.close()
+        }
+      })
       it('keeps the 700 rows read before the eighth batch failed and asks only for the other 417', async () => {
         const client = await connected()
         const failure = await stopped(client)

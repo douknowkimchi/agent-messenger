@@ -116,6 +116,8 @@ export interface KakaoChat {
    * unknown, never "not a team".
    */
   team?: boolean
+  /** Opt-in observation from this exact CHATINFO only. False includes missing evidence. */
+  explicit_active?: boolean
   last_message: {
     author_id: number
     author_name: string | null

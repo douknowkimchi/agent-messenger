@@ -104,6 +104,7 @@ export type KakaoTalkGetChatFailureReason =
   | 'provider_rejection'
   | 'synthetic_connection_close'
   | 'chat_info_absent'
+  | 'chat_info_not_current'
   | 'transport_or_unknown'
 
 /** Counts and comparisons only; never member identities, names or packet bodies. */
@@ -645,8 +646,7 @@ function requiredChatType(value: unknown): KakaoChat['type'] {
   return requiredNonNegativeInteger(value, 'type')
 }
 
-function channelInfoToChatData(body: Record<string, unknown>, expectedChatId: string): ChatData {
-  const info = extractChannelInfo(body, expectedChatId)
+function channelInfoToChatData(info: ChannelInfoData): ChatData {
   const type = requiredChatType(info.type)
   const activeMembers = requiredNonNegativeInteger(info.activeMembersCount, 'activeMembersCount')
   // A count Kakao marks invalid is unknown: never report it as 0 unread.
@@ -967,6 +967,28 @@ function assertLocoOk(response: LocoPacket, command: string): void {
   }
 }
 
+function writeResult(response: LocoPacket, chatId: string) {
+  if (!Number.isSafeInteger(response.statusCode) ||
+      (response.body?.status !== undefined && !Number.isSafeInteger(response.body.status))) {
+    throw new Error('WRITE acknowledgement status invalid')
+  }
+  try {
+    assertLocoOk(response, 'WRITE')
+  } catch (error) {
+    if (error instanceof LocoResponseError && error.responseFailureKind === 'provider_rejection' &&
+        error.serverStatus !== undefined) {
+      return { success: false as const, status_code: error.serverStatus }
+    }
+    throw error
+  }
+  const logId = positiveSignedInt64String(response.body.logId)
+  if (logId === null || (response.body.chatId !== undefined &&
+      positiveSignedInt64String(response.body.chatId) !== chatId)) {
+    throw new Error('WRITE acknowledgement identity invalid')
+  }
+  return { success: true as const, status_code: 0, chat_id: chatId, log_id: logId }
+}
+
 // Inverse only of node-kakao 8512e469 OpenUploadApiClient's three link-image
 // URL builders. No arbitrary display URL, upload, decoding or guessed default.
 function nicknameProfile(record: Record<string, unknown>, nickname: unknown) {
@@ -1243,15 +1265,17 @@ function confirmedMemberNames(rounds: MemberRounds): Array<{ user_id: string; ni
   return confirmed
 }
 
-function channelMemberView(
-  body: Record<string, unknown>,
-  expectedChatId: string,
-): {
+class RoomNoLongerCurrent extends Error {
+  constructor(readonly reason: 'missing' | 'left' | 'invalid') {
+    super('CHATINFO response invalid or left room')
+  }
+}
+
+function channelMemberView(info: ChannelInfoData): {
   activeMembers: number
   records: Array<Record<string, unknown>>
   ids: Set<string>
 } {
-  const info = extractChannelInfo(body, expectedChatId)
   const activeMembers = requiredNonNegativeInteger(info.activeMembersCount, 'activeMembersCount')
   const displayMembers = exactMemberRecords(info.displayMembers ?? [], 'CHATINFO', activeMembers)
   if (displayMembers.records.length > activeMembers) {
@@ -1748,7 +1772,7 @@ export class KakaoTalkClient {
     const parsedChatId = parseReadStateInput(chatId, 'chat')
     const session = await this.acquireSession()
     try {
-      return this.decodeChatReadState(await session.getChannelInfo(parsedChatId), chatId)
+      return this.decodeChatReadState(session, await session.getChannelInfo(parsedChatId), chatId)
     } catch (error) {
       throw wrapError(error, 'get_chat_read_state_failed', { classifyResponseFailure: true })
     }
@@ -1766,7 +1790,7 @@ export class KakaoTalkClient {
       const response = await session.getChannelInfo(parsedChatId)
       options.signal?.throwIfAborted()
       this.assertHistorySession(session)
-      const result = this.decodeChatReadState(response, chatId)
+      const result = this.decodeChatReadState(session, response, chatId)
       this.assertHistorySession(session)
       return result
     } catch (error) {
@@ -1795,7 +1819,7 @@ export class KakaoTalkClient {
     try {
       const response = await session!.getChannelInfo(cid)
       check()
-      const read_state = this.decodeChatReadState(response, chatId)
+      const read_state = this.decodeChatReadState(session!, response, chatId)
       if (!isOpenKakaoChatType(read_state.type) || read_state.link_id !== linkId) {
         throw new Error('open_room_identity_link_mismatch')
       }
@@ -1811,14 +1835,26 @@ export class KakaoTalkClient {
     }
   }
 
-  private decodeChatReadState(response: LocoPacket, chatId: string): KakaoChatReadState {
+  private checkedRoomInfo(session: LocoSession, response: LocoPacket, room: string): ChannelInfoData {
     assertLocoOk(response, 'CHATINFO')
-    const info = extractChannelInfo(response.body, chatId)
-    // extractChannelInfo owns same-room extraction; additionally reject values
-    // its legacy permissive ID conversion could truncate or round.
-    if (readStateId(info.chatId) !== chatId || (info.left !== undefined && info.left !== false)) {
-      throw new Error('CHATINFO response invalid or left room')
+    if (response.body.chatInfo == null) throw new RoomNoLongerCurrent('missing')
+    let info: ChannelInfoData
+    try {
+      info = extractChannelInfo(response.body, room)
+    } catch {
+      throw new RoomNoLongerCurrent('invalid')
     }
+    // The legacy long conversion alone may round or truncate the supplied room ID.
+    if (readStateId(info.chatId) !== room) throw new RoomNoLongerCurrent('invalid')
+    if (info.left !== undefined && info.left !== false) {
+      this.membershipPushes.retire(session, room)
+      throw new RoomNoLongerCurrent(info.left === true ? 'left' : 'invalid')
+    }
+    return info
+  }
+
+  private decodeChatReadState(session: LocoSession, response: LocoPacket, chatId: string): KakaoChatReadState {
+    const info = this.checkedRoomInfo(session, response, chatId)
     const type = requiredChatType(info.type)
     if ((typeof type === 'number' && !Number.isSafeInteger(type)) || (typeof type === 'string' && !type.trim())) {
       throw new Error('CHATINFO response invalid type')
@@ -1850,7 +1886,7 @@ export class KakaoTalkClient {
    * strings, including DirectChat, MultiChat, PlusChat, MemoChat, OM, and OD;
    * unknown non-empty strings are preserved for forward compatibility.
    */
-  async getChatOnce(chatId: string, options: { signal?: AbortSignal } = {}): Promise<KakaoChat> {
+  async getChatOnce(chatId: string, options: { signal?: AbortSignal; observeActive?: boolean } = {}): Promise<KakaoChat> {
     const cid = parseChatId(chatId), state = this.state, session = state?.session
     const check = () => {
       options.signal?.throwIfAborted()
@@ -1859,7 +1895,7 @@ export class KakaoTalkClient {
       }
     }
     check()
-    const result = await this.getChatOnSession(session!, cid, longToString(cid), check)
+    const result = await this.getChatOnSession(session!, cid, longToString(cid), check, options.observeActive)
     check()
     return result
   }
@@ -1926,35 +1962,20 @@ export class KakaoTalkClient {
     }
   }
 
-  async getChat(chatId: string): Promise<KakaoChat> {
+  async getChat(chatId: string, options: { observeActive?: boolean } = {}): Promise<KakaoChat> {
     const parsedChatId = parseChatId(chatId)
     const normalizedChatId = longToString(parsedChatId)
-    return this.executeWithReconnect(({ session }) => this.getChatOnSession(session, parsedChatId, normalizedChatId))
+    return this.executeWithReconnect(({ session }) => this.getChatOnSession(session, parsedChatId, normalizedChatId, undefined, options.observeActive))
   }
 
-  private async getChatOnSession(session: LocoSession, parsedChatId: Long, normalizedChatId: string, check?: () => void): Promise<KakaoChat> {
+  private async getChatOnSession(session: LocoSession, parsedChatId: Long, normalizedChatId: string, check?: () => void, observeActive = false): Promise<KakaoChat> {
     check?.()
     try {
       const response = await session.getChannelInfo(parsedChatId)
       check?.()
-      assertLocoOk(response, 'CHATINFO')
-      const body = response.body as Record<string, unknown>
-      const chatInfo = body.chatInfo
-      const isLeftChatInfo =
-        chatInfo !== null &&
-        typeof chatInfo === 'object' &&
-        !Array.isArray(chatInfo) &&
-        (chatInfo as Record<string, unknown>).left === true
-      if (isLeftChatInfo) {
-        extractChannelInfo(body, normalizedChatId)
-      }
-      if (chatInfo === undefined || chatInfo === null || isLeftChatInfo) {
-        throw new KakaoTalkError('CHATINFO response missing chatInfo', 'get_chat_failed', {
-          responseFailureKind: 'transient_or_unknown',
-          getChatFailureReason: 'chat_info_absent',
-        })
-      }
-      const chat = channelInfoToChatData(body, normalizedChatId)
+      const info = this.checkedRoomInfo(session, response, normalizedChatId)
+      const body = response.body
+      const chat = channelInfoToChatData(info)
       this.nameCache.ingest([chat])
       const team = readTeamMeta(response, normalizedChatId)
 
@@ -1973,8 +1994,17 @@ export class KakaoTalkClient {
         }
       }
 
-      return formatChat(chat, title, this.nameCache, team)
+      const result = formatChat(chat, title, this.nameCache, team)
+      if (observeActive === true) result.explicit_active = info.left === false
+      return result
     } catch (error) {
+      if (error instanceof RoomNoLongerCurrent && (observeActive === true || error.reason !== 'invalid')) {
+        const absent = error.reason === 'missing' || observeActive !== true
+        throw new KakaoTalkError(absent ? 'CHATINFO response missing chatInfo' : 'CHATINFO room no longer current', 'get_chat_failed', {
+          responseFailureKind: 'transient_or_unknown',
+          getChatFailureReason: absent ? 'chat_info_absent' : 'chat_info_not_current',
+        })
+      }
       throw wrapError(error, 'get_chat_failed', {
         classifyResponseFailure: true,
         classifyGetChatFailure: true,
@@ -2380,16 +2410,14 @@ export class KakaoTalkClient {
     check?.()
     const firstChatResponse = await session.getChannelInfo(parsedChatId)
     check?.()
-    assertLocoOk(firstChatResponse, 'CHATINFO')
-    const firstChat = channelMemberView(firstChatResponse.body as Record<string, unknown>, normalizedChatId)
+    const firstChat = channelMemberView(this.checkedRoomInfo(session, firstChatResponse, normalizedChatId))
     const firstMemberResponse = await session.getAllMembers(parsedChatId)
     check?.()
     assertLocoOk(firstMemberResponse, 'GETMEM')
     const firstMembers = exactMemberRecords(firstMemberResponse.body.members ?? [], 'GETMEM')
     const secondChatResponse = await session.getChannelInfo(parsedChatId)
     check?.()
-    assertLocoOk(secondChatResponse, 'CHATINFO')
-    const secondChat = channelMemberView(secondChatResponse.body as Record<string, unknown>, normalizedChatId)
+    const secondChat = channelMemberView(this.checkedRoomInfo(session, secondChatResponse, normalizedChatId))
     const secondMemberResponse = await session.getAllMembers(parsedChatId)
     check?.()
     assertLocoOk(secondMemberResponse, 'GETMEM')
@@ -2524,8 +2552,7 @@ export class KakaoTalkClient {
     try {
       const before = await session.getChannelInfo(cid)
       check()
-      assertLocoOk(before, 'CHATINFO')
-      const first = channelMemberView(before.body as Record<string, unknown>, normalizedChatId)
+      const first = channelMemberView(this.checkedRoomInfo(session, before, normalizedChatId))
       if (first.activeMembers < 1 || first.activeMembers > 5000) throw new Error('member_entry_count_invalid')
       let members: ReturnType<typeof exactMemberRecords>
       if (resumed) {
@@ -2542,8 +2569,7 @@ export class KakaoTalkClient {
       }
       const after = await session.getChannelInfo(cid)
       check()
-      assertLocoOk(after, 'CHATINFO')
-      const second = channelMemberView(after.body as Record<string, unknown>, normalizedChatId)
+      const second = channelMemberView(this.checkedRoomInfo(session, after, normalizedChatId))
       if (
         first.activeMembers !== second.activeMembers ||
         members.records.length !== second.activeMembers ||
@@ -2576,6 +2602,7 @@ export class KakaoTalkClient {
       }
     } catch (error) {
       const failure = wrapError(error, 'get_member_snapshot_failed')
+      if (error instanceof RoomNoLongerCurrent && error.reason !== 'missing') progress = undefined
       if (progress && progress.state === this.state && !this.closed && progress.rows.size < progress.ids.length) {
         const handle: KakaoMemberEntryProgress = Object.freeze({
           chat_id: normalizedChatId,
@@ -2821,27 +2848,20 @@ export class KakaoTalkClient {
   }
 
   async sendMessage(chatId: string, text: string, options?: { replyTo?: KakaoReplyTarget }): Promise<KakaoSendResult> {
-    return this.executeWithReconnect(async ({ session }) => {
-      try {
-        const response = options?.replyTo
-          ? await session.sendReply(
-              parseLong(chatId),
-              text,
-              buildReplyExtra(options.replyTo) as unknown as Record<string, unknown>,
-            )
-          : await session.sendMessage(parseLong(chatId), text)
-
-        return {
-          success: response.statusCode === 0,
-          status_code: response.statusCode,
-          chat_id: chatId,
-          log_id: longToString(response.body.logId),
-          sent_at: response.body.sendAt as number,
-        }
-      } catch (error) {
-        throw wrapError(error, 'send_message_failed')
-      }
-    })
+    const target = parsePositiveSignedInt64(chatId, 'chat')
+    // Acquire once before WRITE. Losing the acknowledgement must never replay the message on a replacement.
+    const { session } = await this.ensureSession()
+    try {
+      const response = options?.replyTo
+        ? await session.sendReply(target, text, buildReplyExtra(options.replyTo) as unknown as Record<string, unknown>)
+        : await session.sendMessage(target, text)
+      const result = writeResult(response, chatId)
+      return result.success
+        ? { ...result, sent_at: response.body.sendAt as number }
+        : { ...result, chat_id: chatId, log_id: '0', sent_at: 0 }
+    } catch (error) {
+      throw wrapError(error, 'send_message_failed', { classifyResponseFailure: true })
+    }
   }
 
   /** One plain WRITE on the already connected session. Never acquire or replay on a replacement. */
@@ -2851,22 +2871,8 @@ export class KakaoTalkClient {
       throw new KakaoTalkError('No prepared session for WRITE', 'send_session_not_ready')
     }
     try {
-      const response = await this.state.session.sendMessage(target, text)
-      if (!Number.isSafeInteger(response.statusCode) ||
-          (response.body?.status !== undefined && !Number.isSafeInteger(response.body.status))) {
-        throw new Error('WRITE acknowledgement status invalid')
-      }
-      assertLocoOk(response, 'WRITE')
-      const logId = positiveSignedInt64String(response.body.logId)
-      if (logId === null || (response.body.chatId !== undefined &&
-          positiveSignedInt64String(response.body.chatId) !== chatId)) {
-        throw new Error('WRITE acknowledgement identity invalid')
-      }
-      return { success: true, status_code: 0, chat_id: chatId, log_id: logId }
+      return writeResult(await this.state.session.sendMessage(target, text), chatId)
     } catch (error) {
-      if (error instanceof LocoResponseError && error.responseFailureKind === 'provider_rejection') {
-        return { success: false, status_code: error.serverStatus }
-      }
       throw wrapError(error, 'send_message_failed', { classifyResponseFailure: true })
     }
   }

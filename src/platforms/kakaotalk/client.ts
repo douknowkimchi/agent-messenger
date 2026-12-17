@@ -89,6 +89,15 @@ export type KakaoSessionEvent =
 export type KakaoPushHandler = (packet: LocoPacket) => void
 export type KakaoSessionEventHandler = (event: KakaoSessionEvent) => void
 
+const CONNECT_FAILURE_CODES = ['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE',
+  'EACCES', 'EPERM', 'ENOENT', 'ENOSPC', 'EROFS', 'EIO'] as const
+
+/** Only the failed connect step and a recognized system code. Never copy an error message. */
+export type KakaoTalkConnectFailure = Readonly<{
+  stage: 'sync_read' | 'session_login' | 'sync_merge' | 'sync_save' | 'name_cache'
+  reason: (typeof CONNECT_FAILURE_CODES)[number] | 'unknown'
+}>
+
 export type KakaoTalkResponseFailureKind = 'provider_rejection' | 'transient_or_unknown'
 export type KakaoTalkResponseStatusSource = 'packet' | 'body'
 /** The step a failed media send had reached. A fixed diagnostic, never provider or user data. */
@@ -190,6 +199,7 @@ export class KakaoTalkError extends Error {
   readonly serverStatus?: number
   readonly responseFailureKind?: KakaoTalkResponseFailureKind
   readonly responseStatusSource?: KakaoTalkResponseStatusSource
+  declare readonly connectFailure?: KakaoTalkConnectFailure
   readonly getChatFailureReason?: KakaoTalkGetChatFailureReason
   readonly memberSnapshotFailure?: Readonly<KakaoTalkMemberSnapshotFailure>
   readonly memberEntryFailure?: Readonly<KakaoTalkMemberEntryFailure>
@@ -210,6 +220,7 @@ export class KakaoTalkError extends Error {
       serverStatus?: number
       responseFailureKind?: KakaoTalkResponseFailureKind
       responseStatusSource?: KakaoTalkResponseStatusSource
+      connectFailure?: KakaoTalkConnectFailure
       getChatFailureReason?: KakaoTalkGetChatFailureReason
       memberSnapshotFailure?: Readonly<KakaoTalkMemberSnapshotFailure>
       memberEntryFailure?: Readonly<KakaoTalkMemberEntryFailure>
@@ -225,6 +236,7 @@ export class KakaoTalkError extends Error {
     this.serverStatus = options?.serverStatus
     this.responseFailureKind = options?.responseFailureKind
     this.responseStatusSource = options?.responseStatusSource
+    if (code === 'login_failed' && options?.connectFailure) this.connectFailure = options.connectFailure
     this.getChatFailureReason = options?.getChatFailureReason
     this.memberSnapshotFailure = options?.memberSnapshotFailure
     this.memberEntryFailure = options?.memberEntryFailure
@@ -1603,8 +1615,10 @@ export class KakaoTalkClient {
       }
     })
 
+    let stage: KakaoTalkConnectFailure['stage'] = 'sync_read'
     try {
       const syncState = await loadSyncState(credentials?.deviceUuid ?? this.deviceUuid!)
+      stage = 'session_login'
       const loginResult = await session.login(
         credentials?.oauthToken ?? this.oauthToken!,
         credentials?.userId ?? this.userId!,
@@ -1613,18 +1627,26 @@ export class KakaoTalkClient {
         credentials?.deviceType ?? this.deviceType,
       )
 
+      stage = 'sync_merge'
       const newSyncState = mergeSyncState(syncState, loginResult)
+      stage = 'sync_save'
       await saveSyncState(credentials?.deviceUuid ?? this.deviceUuid!, newSyncState)
 
+      stage = 'name_cache'
       this.nameCache.ingest((loginResult.chatDatas ?? []) as ChatData[])
 
       return { session, loginResult }
     } catch (error) {
       session.close()
-      const code = isLoginResponseError(error) ? error.code : 'login_failed'
-      throw new KakaoTalkError(error instanceof Error ? error.message : String(error), code, {
+      const response = isLoginResponseError(error) ? error : undefined
+      const systemCode = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined
+      throw new KakaoTalkError(error instanceof Error ? error.message : String(error), response?.code ?? 'login_failed', {
         cause: error,
-        serverStatus: isLoginResponseError(error) ? error.serverStatus : undefined,
+        serverStatus: response?.serverStatus,
+        connectFailure: response ? undefined : {
+          stage,
+          reason: CONNECT_FAILURE_CODES.find(code => code === systemCode) ?? 'unknown',
+        },
       })
     }
   }

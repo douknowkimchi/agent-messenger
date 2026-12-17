@@ -16,6 +16,7 @@ const priorConfigDir = process.env.AGENT_MESSENGER_CONFIG_DIR
 process.env.AGENT_MESSENGER_CONFIG_DIR = memoryRoot
 const memoryFiles = new Map<string, string>()
 let fsEffects = 0
+let syncWriteFailure: Error | undefined
 function memoryPath(path: unknown): string {
   const normalized = String(path).replaceAll('\\', '/')
   if (!normalized.startsWith(memoryRoot + '/')) throw new Error('Unexpected synthetic file path')
@@ -31,7 +32,10 @@ mock.module('node:fs/promises', () => ({ ...diskPromises,
     if (value === undefined) throw Object.assign(new Error('Synthetic missing file'), { code: 'ENOENT' })
     return value
   },
-  writeFile: async (path: unknown, data: unknown) => { memoryFiles.set(memoryPath(path), String(data)) },
+  writeFile: async (path: unknown, data: unknown) => {
+    if (syncWriteFailure) throw syncWriteFailure
+    memoryFiles.set(memoryPath(path), String(data))
+  },
 }))
 afterAll(() => {
   if (priorConfigDir === undefined) delete process.env.AGENT_MESSENGER_CONFIG_DIR
@@ -41,7 +45,7 @@ afterAll(() => {
 })
 beforeEach(() => { memoryFiles.clear(); fsEffects = 0 })
 afterEach(() => { for (const session of sessions) session.close() })
-let loginFailure: Error | undefined
+let loginFailure: unknown
 
 const sessions: MockLocoSession[] = []
 const loginCalls: Array<{
@@ -71,7 +75,7 @@ class MockLocoSession {
     deviceType: string,
   ) => Promise<unknown> = async (oauthToken, userId, deviceUuid, syncState, deviceType) => {
     loginCalls.push({ oauthToken, userId, deviceUuid, syncState, deviceType })
-    if (loginFailure) throw loginFailure
+    if (loginFailure !== undefined) throw loginFailure
     return this.loginResult
   }
 
@@ -485,7 +489,69 @@ describe('SDK_ADMISSION', () => {
     for (const listener of ownedListeners.splice(0)) listener.stop()
     for (const client of ownedClients.splice(0)) client.close()
     loginFailure = undefined
+    syncWriteFailure = undefined
   })
+
+  for (const [stage, reason] of [
+    ['sync_read', 'unknown'], ['session_login', 'ECONNRESET'], ['sync_merge', 'unknown'],
+    ['sync_save', 'ENOSPC'], ['name_cache', 'unknown'],
+  ] as const) {
+    it('connect failure reaches the listener once at ' + stage, async () => {
+      const secret = 'SYNTHETIC_PRIVATE_SENTINEL'
+      const failure = Object.assign(new Error(secret), { code: reason === 'unknown' ? secret : reason })
+      let admissions = 0
+      const client = await admittedClient(() => { admissions++; return true })
+      const listener = attachedListener(client)
+      const errors: Error[] = []
+      listener.on('error', error => errors.push(error))
+      if (stage === 'sync_read') memoryFiles.set(memoryRoot + '/kakaotalk-sync-state-' + CREDS.deviceUuid + '.json', secret)
+      if (stage === 'session_login') loginFailure = failure
+      if (stage === 'sync_save') syncWriteFailure = failure
+      const onLogin = MockLocoSession.prototype.login
+      if (stage === 'sync_merge' || stage === 'name_cache') {
+        MockLocoSession.prototype.login = function (...args) {
+          if (stage === 'sync_merge') Object.defineProperty(this.loginResult, 'revision', { get() { throw failure } })
+          else this.loginResult.chatDatas = [{ c: 1, get i() { throw failure } }]
+          return onLogin.apply(this, args)
+        }
+      }
+      try {
+        await listener.start()
+      } finally {
+        MockLocoSession.prototype.login = onLogin
+      }
+      expect(errors).toHaveLength(1)
+      expect(errors[0]).toBeInstanceOf(KakaoTalkError)
+      const error = errors[0] as KakaoTalkError
+      expect(error.code).toBe('login_failed')
+      expect(error.connectFailure).toEqual({ stage, reason })
+      expect(JSON.stringify(error.connectFailure)).not.toContain(secret)
+      expect(error.phase).toBeUndefined()
+      expect(error.serverStatus).toBeUndefined()
+      if (stage !== 'sync_read') expect(error.cause).toBe(failure)
+      expect(admissions).toBe(1)
+      expect(loginCalls).toHaveLength(stage === 'sync_read' ? 0 : 1)
+      expect(sessions).toHaveLength(1)
+      expect(sessions[0].closed).toBe(true)
+      expect(client.isConnected()).toBe(false)
+      expect(memoryFiles.size).toBe(stage === 'sync_read' || stage === 'name_cache' ? 1 : 0)
+    })
+  }
+
+  for (const [name, cause] of [
+    ['unlisted code', Object.assign(new Error('PRIVATE'), { code: 'PRIVATE' })],
+    ['non-error', { code: 'ECONNRESET' }], ['null', null],
+  ] as const) {
+    it('connect failure keeps unknown for ' + name, async () => {
+      loginFailure = cause
+      const client = await admittedClient(() => true)
+      await expect(client.acquireSession()).rejects.toMatchObject({
+        code: 'login_failed', connectFailure: { stage: 'session_login', reason: 'unknown' },
+      })
+      expect(loginCalls).toHaveLength(1)
+      expect(sessions[0].closed).toBe(true)
+    })
+  }
 
   it('A02 reserves once for concurrent public listener/acquire/API, not login or live reuse', async () => {
     const contexts: KakaoConnectionAdmissionContext[] = []
@@ -757,6 +823,8 @@ describe('SDK_ADMISSION', () => {
       if (result.status === 'rejected') {
         expect(result.reason.code).toBe(code)
         expect(result.reason.cause).toBe(sourceError)
+        expect(result.reason.connectFailure).toEqual(code === 'login_failed'
+          ? { stage: 'session_login', reason: 'unknown' } : undefined)
         expect(result.reason.serverStatus).toBe(code === 'invalid_access_token' ? -950 : code === 'login_rejected' ? -777 : undefined)
       }
       expect(sessions.length).toBe(1)

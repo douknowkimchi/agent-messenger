@@ -79,10 +79,10 @@ class MockLocoSession {
     return this.loginResult
   }
 
-  sendMessageImpl: (chatId: unknown, text: string) => Promise<unknown> = async () => ({
+  sendMessage = mock(async (_chatId: unknown, _text: string) => ({
     statusCode: 0,
     body: { logId: { low: 1, high: 0 }, sendAt: 1 },
-  })
+  }))
 
   getChatLogsImpl: () => Promise<unknown> = async () => ({
     body: { status: 0, chatLogs: [], eof: true },
@@ -102,17 +102,13 @@ class MockLocoSession {
     return this.loginImpl(oauthToken, userId, deviceUuid, syncState, deviceType)
   }
 
-  sendMessage(chatId: unknown, text: string): Promise<unknown> {
-    return this.sendMessageImpl(chatId, text)
-  }
-
   getChatLogs(): Promise<unknown> {
     return this.getChatLogsImpl()
   }
 
-  getChatList(): Promise<unknown> {
-    return Promise.resolve({ body: { chatDatas: [], lastTokenId: { low: 0, high: 0 }, eof: true } })
-  }
+  getChatList = mock(async () => ({
+    body: { chatDatas: [], lastTokenId: { low: 0, high: 0 }, eof: true },
+  }))
 
   getChatInfo(): Promise<unknown> {
     return Promise.resolve({ body: { l: { low: 0, high: 0 } } })
@@ -158,6 +154,16 @@ const CREDS = {
 
 function currentSession(): MockLocoSession {
   return sessions[sessions.length - 1]!
+}
+
+function concurrentReadsOnDisconnect(client: KakaoTalkClient, dead: MockLocoSession) {
+  // An empty login snapshot forces LCHATLIST even with eof=true. Close before
+  // the rejection reaches executeWithReconnect so all three reads need a replacement.
+  dead.getChatList.mockImplementation(async () => {
+    dead.simulateRemoteClose()
+    throw new Error('Synthetic socket close')
+  })
+  return [client.getChats(), client.getChats(), client.getChats()]
 }
 
 describe('KakaoTalkClient + KakaoTalkListener integration (shared LOCO session)', () => {
@@ -358,7 +364,7 @@ describe('KakaoTalkClient + KakaoTalkListener integration (shared LOCO session)'
   })
 
   it('does not open duplicate LOGINLIST when concurrent calls trigger executeWithReconnect retry', async () => {
-    // given — a client+listener with a slow LOGINLIST so concurrent reconnects can collide
+    // given — a slow LOGINLIST so concurrent reconnects can collide
     let inflight = 0
     let peakInflight = 0
     const originalLogin = MockLocoSession.prototype.login
@@ -375,28 +381,17 @@ describe('KakaoTalkClient + KakaoTalkListener integration (shared LOCO session)'
 
     try {
       const client = await new KakaoTalkClient().login(CREDS)
-      await client.sendMessage('100', 'prime')
+      await client.acquireSession()
       expect(sessions.length).toBe(1)
       expect(loginCalls.length).toBe(1)
 
-      // Make the live session's sendMessage drop the socket and then throw — modeling a
-      // mid-flight TCP reset where the remote-close handler nulls this.state synchronously
-      // before the operation rejection bubbles up to executeWithReconnect's catch block.
-      // This is the precise window the executeWithReconnect retry path was designed for.
       const dead = sessions[0]!
-      dead.sendMessageImpl = async function () {
-        dead.simulateRemoteClose()
-        throw new Error('socket closed')
-      }
-
-      // when — three concurrent sendMessage calls all hit the dead session and retry
-      await Promise.all([
-        client.sendMessage('100', 'a'),
-        client.sendMessage('100', 'b'),
-        client.sendMessage('100', 'c'),
-      ])
+      const results = await Promise.all(concurrentReadsOnDisconnect(client, dead))
 
       // then — exactly ONE replacement LOGINLIST regardless of retry collisions
+      expect(results).toEqual([[], [], []])
+      expect(dead.getChatList).toHaveBeenCalledTimes(3)
+      expect(currentSession().getChatList).toHaveBeenCalledTimes(3)
       expect(peakInflight).toBe(1)
       expect(loginCalls.length).toBe(2)
       expect(sessions.length).toBe(2)
@@ -691,9 +686,10 @@ describe('SDK_ADMISSION', () => {
       const client = await admittedClient(() => ++admissions === 1 ? true : gate.promise)
       await client.acquireSession()
       const dead = currentSession()
-      dead.sendMessageImpl = async () => { dead.simulateRemoteClose(); throw new Error('Synthetic socket close') }
-      const api = Promise.allSettled([client.sendMessage('100', 'a'), client.sendMessage('100', 'b'), client.sendMessage('100', 'c')])
+      const api = Promise.allSettled(concurrentReadsOnDisconnect(client, dead))
       await settle()
+      expect(dead.getChatList).toHaveBeenCalledTimes(3)
+      expect(admissions).toBe(2)
       const health = Promise.allSettled([client.acquireSession()])
       expect(admissions).toBe(2)
       expect(sessions.length).toBe(1)
@@ -705,9 +701,42 @@ describe('SDK_ADMISSION', () => {
       }
       expect(sessions.length).toBe(allowed ? 2 : 1)
       expect(loginCalls.length).toBe(allowed ? 2 : 1)
+      expect(sessions.map(session => session.getChatList.mock.calls.length)).toEqual(allowed ? [3, 3] : [3])
       expect(admissions).toBe(2)
     })
   }
+
+  it('keeps concurrent WRITE losses unknown and reconnects only for a later read', async () => {
+    let admissions = 0
+    const client = await admittedClient(() => { admissions++; return true })
+    await client.acquireSession()
+    const dead = currentSession()
+    dead.sendMessage.mockImplementation(async () => {
+      dead.simulateRemoteClose()
+      throw new Error('Synthetic disconnect after WRITE')
+    })
+    const texts = ['a', 'b', 'c']
+    const results = await Promise.allSettled(texts.map(text => client.sendMessage('100', text)))
+    for (const result of results) {
+      expect(result).toMatchObject({
+        status: 'rejected',
+        reason: { code: 'send_message_failed', responseFailureKind: 'transient_or_unknown' },
+      })
+    }
+    expect(dead.sendMessage.mock.calls.map(([, text]) => text)).toEqual(texts)
+    expect(client.isConnected()).toBe(false)
+    expect(admissions).toBe(1)
+    expect(loginCalls.length).toBe(1)
+    expect(sessions.length).toBe(1)
+
+    expect(await client.getChats()).toEqual([])
+    expect(admissions).toBe(2)
+    expect(loginCalls.length).toBe(2)
+    expect(sessions.length).toBe(2)
+    expect(currentSession().getChatList).toHaveBeenCalledTimes(1)
+    expect(currentSession().sendMessage).not.toHaveBeenCalled()
+    expect(dead.sendMessage).toHaveBeenCalledTimes(3)
+  })
 
   it('A09 two clients share an external synthetic reservation rather than client-local budget', async () => {
     let remaining = 1, calls = 0

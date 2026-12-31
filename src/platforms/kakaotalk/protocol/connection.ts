@@ -4,10 +4,21 @@ import { connect as tlsConnect } from 'node:tls'
 import { debug } from '@/shared/utils/stderr'
 
 import { LocoCrypto } from './crypto'
-import { decodePacket, encodePacket } from './packet'
+import { type PacketHeader, decodePacket, encodePacket } from './packet'
 import type { LocoPacket } from './types'
 
 export const DEFAULT_SEND_TIMEOUT_MS = 15_000
+
+export type PacketFailureObservation =
+  | { kind: 'error' | 'timeout'; error: unknown; header?: never }
+  | { kind: 'decode'; error: unknown; header?: PacketHeader }
+
+type PendingPacket = {
+  resolve: (packet: LocoPacket) => void
+  reject: (error: unknown) => void
+  timer: ReturnType<typeof setTimeout>
+  observeFailure?: (failure: PacketFailureObservation) => void
+}
 
 export class LocoConnection {
   private socket: Socket | null = null
@@ -17,10 +28,7 @@ export class LocoConnection {
   private buffer = Buffer.alloc(0)
   private decryptedBuffer = Buffer.alloc(0)
   private packetIdCounter = 0
-  private pendingResolvers = new Map<
-    number,
-    { resolve: (packet: LocoPacket) => void; timer: ReturnType<typeof setTimeout> }
-  >()
+  private pendingResolvers = new Map<number, PendingPacket>()
   private timedOutIds = new Set<number>()
   private pushHandler: ((packet: LocoPacket) => void) | null = null
   private closeHandler: (() => void) | null = null
@@ -28,22 +36,27 @@ export class LocoConnection {
   async connectTls(host: string, port: number): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const socket = tlsConnect({ host, port, rejectUnauthorized: true }, () => resolve())
-      this.socket = socket
-      socket.on('error', reject)
-      socket.on('data', (data: Buffer) => this.onData(data))
-      socket.on('close', () => this.handleClose())
+      this.bindSocket(socket, reject)
     })
   }
 
   async connectSecure(host: string, port: number): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const socket = netConnect({ host, port }, () => resolve())
-      this.socket = socket
-      socket.on('error', reject)
-      socket.on('data', (data: Buffer) => this.onData(data))
-      socket.on('close', () => this.handleClose())
+      this.bindSocket(socket, reject)
     })
     await this.performHandshake()
+  }
+
+  private bindSocket(socket: Socket, rejectConnect: (error: Error) => void): void {
+    this.socket = socket
+    socket.on('error', (error) => {
+      rejectConnect(error)
+      // The socket error can precede a close that supplies a synthetic response.
+      for (const pending of this.pendingResolvers.values()) pending.observeFailure?.({ kind: 'error', error })
+    })
+    socket.on('data', (data: Buffer) => this.onData(data))
+    socket.on('close', () => this.handleClose())
   }
 
   private async performHandshake(): Promise<void> {
@@ -76,7 +89,11 @@ export class LocoConnection {
     }
   }
 
-  async sendPacket(method: string, body: Record<string, unknown> = {}): Promise<LocoPacket> {
+  async sendPacket(
+    method: string,
+    body: Record<string, unknown> = {},
+    observeFailure?: PendingPacket['observeFailure'],
+  ): Promise<LocoPacket> {
     const packetId = ++this.packetIdCounter
     const packet: LocoPacket = {
       packetId,
@@ -90,20 +107,22 @@ export class LocoConnection {
     const data = this.crypto ? this.crypto.encrypt(raw) : raw
 
     return new Promise((resolve, reject) => {
-      let entry: {
-        resolve: (packet: LocoPacket) => void
-        timer: ReturnType<typeof setTimeout>
-      }
+      let entry: PendingPacket
       const timer = setTimeout(() => {
         if (this.pendingResolvers.get(packetId) !== entry) return
         this.pendingResolvers.delete(packetId)
         this.timedOutIds.add(packetId)
-        reject(new Error(`LOCO packet timeout: ${method} (${DEFAULT_SEND_TIMEOUT_MS}ms)`))
+        const error = new Error(`LOCO packet timeout: ${method} (${DEFAULT_SEND_TIMEOUT_MS}ms)`)
+        observeFailure?.({ kind: 'timeout', error })
+        reject(error)
       }, DEFAULT_SEND_TIMEOUT_MS)
-      entry = { resolve, timer }
+      entry = { resolve, reject, timer, observeFailure }
       this.pendingResolvers.set(packetId, entry)
 
-      void this.write(data).catch((error: unknown) => {
+      const observeWriteError = observeFailure && ((error: Error) => {
+        if (this.pendingResolvers.get(packetId) === entry) observeFailure({ kind: 'error', error })
+      })
+      void this.write(data, observeWriteError).catch((error: unknown) => {
         if (this.pendingResolvers.get(packetId) !== entry) return
         clearTimeout(entry.timer)
         this.pendingResolvers.delete(packetId)
@@ -129,13 +148,20 @@ export class LocoConnection {
     this.timedOutIds.clear()
   }
 
-  private write(data: Buffer): Promise<void> {
+  private write(data: Buffer, observeError?: (error: Error) => void): Promise<void> {
     return new Promise((resolve, reject) => {
       if (!this.socket) {
         reject(new Error('Socket not connected'))
         return
       }
-      this.socket.write(data, (err) => (err ? reject(err) : resolve()))
+      this.socket.write(data, (error) => {
+        if (error) {
+          observeError?.(error)
+          reject(error)
+        } else {
+          resolve()
+        }
+      })
     })
   }
 
@@ -166,25 +192,45 @@ export class LocoConnection {
           decrypted = this.crypto.decrypt(encryptedBody)
         } catch (err) {
           this.receiveGap++
+          // A frame failed before a packet could be associated. Keep this
+          // pending-call observation provisional; it is not response proof.
+          for (const pending of this.pendingResolvers.values()) pending.observeFailure?.({ kind: 'decode', error: err })
           debug(`[loco] decrypt failed: ${(err as Error).message}`)
           continue
         }
 
         this.decryptedBuffer = Buffer.concat([this.decryptedBuffer, decrypted])
 
-        let result = decodePacket(this.decryptedBuffer)
+        let result = decodePacket(this.decryptedBuffer, this.handleBodyDecodeFailure)
         while (result) {
           this.decryptedBuffer = this.decryptedBuffer.subarray(result.bytesConsumed)
+          if (!result.packet) return
           this.dispatchPacket(result.packet)
-          result = decodePacket(this.decryptedBuffer)
+          result = decodePacket(this.decryptedBuffer, this.handleBodyDecodeFailure)
         }
       } else {
-        const result = decodePacket(this.buffer)
+        const result = decodePacket(this.buffer, this.handleBodyDecodeFailure)
         if (!result) return
         this.buffer = this.buffer.subarray(result.bytesConsumed)
+        if (!result.packet) return
         this.dispatchPacket(result.packet)
       }
     }
+  }
+
+  private handleBodyDecodeFailure = (header: PacketHeader, error: unknown): boolean => {
+    const pending = this.pendingResolvers.get(header.packetId)
+    if (!pending?.observeFailure) return false
+    clearTimeout(pending.timer)
+    this.pendingResolvers.delete(header.packetId)
+    pending.observeFailure({ kind: 'decode', error, header })
+    pending.reject(error)
+    try {
+      this.close()
+    } catch {
+      // The observed login request already has its original decode error.
+    }
+    return true
   }
 
   private dispatchPacket(packet: LocoPacket): void {

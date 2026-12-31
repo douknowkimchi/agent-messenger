@@ -18,7 +18,13 @@ export function encodePacket(packet: LocoPacket): Buffer {
   return Buffer.concat([header, bsonBody])
 }
 
-export function decodePacket(data: Buffer): { packet: LocoPacket; bytesConsumed: number } | null {
+export type PacketHeader = Pick<LocoPacket, 'packetId' | 'statusCode' | 'method'>
+type DecodeFailureHandler = (header: PacketHeader, error: unknown) => boolean
+type DecodedPacket<T> = { packet: T; bytesConsumed: number } | null
+
+export function decodePacket(data: Buffer): DecodedPacket<LocoPacket>
+export function decodePacket(data: Buffer, onBodyDecodeFailure: DecodeFailureHandler): DecodedPacket<LocoPacket | null>
+export function decodePacket(data: Buffer, onBodyDecodeFailure?: DecodeFailureHandler): DecodedPacket<LocoPacket | null> {
   if (data.length < LOCO_HEADER_SIZE) return null
 
   const bodyLength = data.readUInt32LE(18)
@@ -37,7 +43,12 @@ export function decodePacket(data: Buffer): { packet: LocoPacket; bytesConsumed:
 
   let body: Record<string, unknown> = {}
   if (bodyType === LOCO_BODY_TYPE_BSON && bodyLength > 0) {
-    body = BSON.deserialize(bodyBuf, { promoteValues: true }) as Record<string, unknown>
+    try {
+      body = BSON.deserialize(bodyBuf, { promoteValues: true }) as Record<string, unknown>
+    } catch (error) {
+      if (!onBodyDecodeFailure?.({ packetId, statusCode, method }, error)) throw error
+      return { packet: null, bytesConsumed: totalLength }
+    }
   }
 
   return {

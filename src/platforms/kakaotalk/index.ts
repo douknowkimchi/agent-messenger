@@ -6,6 +6,7 @@ export type {
   KakaoMediaSendPhase,
   KakaoTalkClientOptions,
   KakaoTalkConnectFailure,
+  KakaoTalkConnectTrace,
   KakaoSessionEvent,
   KakaoTalkGetChatFailureReason,
   KakaoTalkMemberEntryConsistency,

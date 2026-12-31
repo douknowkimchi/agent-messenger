@@ -1,5 +1,6 @@
 import { Binary, Long } from 'bson'
 
+import type { LoginObservation } from '../connect-trace'
 import { KAKAO_MESSAGE_TYPE, type KakaoDeviceType } from '../types'
 import {
   BOOKING_HOST,
@@ -105,12 +106,14 @@ export class LocoSession {
     deviceUuid: string,
     syncState?: SyncState,
     deviceType?: KakaoDeviceType,
+    observation?: LoginObservation,
   ): Promise<LoginListResponse> {
     this.deviceType = deviceType ?? 'tablet'
     const deviceConfig = getLocoDeviceConfig(this.deviceType)
 
-    const { host, port } = await this.bookAndCheckin(userId, deviceConfig)
+    const { host, port } = await this.bookAndCheckin(userId, deviceConfig, observation)
 
+    observation?.enter('session_connect')
     this.connection = new LocoConnection()
     await this.connection.connectSecure(host, port)
 
@@ -121,12 +124,14 @@ export class LocoSession {
       this.connection.onClose(this.closeHandler)
     }
 
+    observation?.enter('login_prepare')
     const chatIds = syncState?.chatIds.map((id) => new Long(id.low, id.high)) ?? []
     const maxIds = syncState?.maxIds.map((id) => new Long(id.low, id.high)) ?? []
     const lastTokenId = syncState ? new Long(syncState.lastTokenId.low, syncState.lastTokenId.high) : Long.fromNumber(0)
     const lbk = syncState?.lbk ?? 0
 
     try {
+      observation?.enter('loginlist_request')
       const response = await this.connection.sendPacket('LOGINLIST', {
         appVer: deviceConfig.appVersion,
         prtVer: PROTOCOL_VERSION,
@@ -144,14 +149,20 @@ export class LocoSession {
         lbk,
         rp: new Binary(Buffer.from([0x00, 0x00, 0xff, 0xff, 0x00, 0x00])),
         bg: false,
-      })
+      }, observation && (failure => observation.transportFailure('LOGINLIST', failure)))
 
+      observation?.receive('LOGINLIST', response)
       const loginResult = validateLoginListResponse(response)
       this.startPing()
       return loginResult
     } catch (error) {
-      this.connection.close()
-      this.connection = null
+      observation?.fail(error)
+      try {
+        this.connection.close()
+        this.connection = null
+      } catch {
+        // Keep the first login error; the owning client still tries to close the session.
+      }
       throw error
     }
   }
@@ -159,14 +170,18 @@ export class LocoSession {
   private async bookAndCheckin(
     userId: string,
     deviceConfig: { os: string; appVersion: string; useSub: boolean },
+    observation?: LoginObservation,
   ): Promise<{ host: string; port: number }> {
+    observation?.enter('booking_connect')
     const bookingConn = new LocoConnection()
     await bookingConn.connectTls(BOOKING_HOST, BOOKING_PORT)
 
+    observation?.enter('getconf_request')
     const bookingResponse = await bookingConn.sendPacket('GETCONF', {
       os: deviceConfig.os,
       model: '',
-    })
+    }, observation && (failure => observation.transportFailure('GETCONF', failure)))
+    observation?.receive('GETCONF', bookingResponse)
     bookingConn.close()
 
     const booking = bookingResponse.body as unknown as BookingResponse
@@ -175,9 +190,11 @@ export class LocoSession {
     const checkinHost = hosts?.[0] ?? CHECKIN_HOST
     const checkinPort = booking.wifi?.ports?.[0] ?? CHECKIN_PORT
 
+    observation?.enter('checkin_connect')
     const checkinConn = new LocoConnection()
     await checkinConn.connectSecure(checkinHost, checkinPort)
 
+    observation?.enter('checkin_request')
     const checkinResponse = await checkinConn.sendPacket('CHECKIN', {
       userId: Number(userId),
       os: deviceConfig.os,
@@ -187,14 +204,19 @@ export class LocoSession {
       lang: LANG,
       countryISO: COUNTRY_ISO,
       useSub: deviceConfig.useSub,
-    })
-    checkinConn.close()
-
+    }, observation && (failure => observation.transportFailure('CHECKIN', failure)))
+    observation?.receive('CHECKIN', checkinResponse)
     const checkin = checkinResponse.body as unknown as CheckinResponse
-    if (!checkin.host || !checkin.port) {
-      throw new Error(`Checkin failed: no host/port in response`)
+    const missingEndpoint = !checkin.host || !checkin.port
+      ? new Error('Checkin failed: no host/port in response')
+      : undefined
+    if (missingEndpoint) observation?.fail(missingEndpoint, 'invalid_response')
+    try {
+      checkinConn.close()
+    } catch (error) {
+      if (!missingEndpoint) throw error
     }
-
+    if (missingEndpoint) throw missingEndpoint
     return { host: checkin.host, port: checkin.port }
   }
 

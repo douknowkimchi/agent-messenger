@@ -750,12 +750,16 @@ function findMaxLogId(logs: Array<Record<string, unknown>>, field: string): Long
 // Adapted page-admission invariant from KiwiTalk chat.rs apply_sync_page,
 // 912528b6407a02a1f9b17cbc6fa3331497e6cabc (Apache-2.0). See protocol/NOTICE.md.
 // Validate the whole page before accepting any record or advancing its cursor.
+function historyRowId(log: unknown, chatId: string): string | null {
+  if (!log || typeof log !== 'object' || Array.isArray(log)) return null
+  const row = log as Record<string, unknown>
+  if (readStateId(row.chatId) !== chatId) return null
+  const id = readStateId(row.logId)
+  return id === '0' ? null : id
+}
+
 function validatedHistoryRows(value: unknown, chatId: string): Array<Record<string, unknown>> {
-  if (!Array.isArray(value) || value.some((log) =>
-    log === null || typeof log !== 'object' || Array.isArray(log) ||
-    readStateId(log.chatId) !== chatId ||
-    readStateId(log.logId) === null || readStateId(log.logId) === '0',
-  )) {
+  if (!Array.isArray(value) || value.some(log => historyRowId(log, chatId) === null)) {
     throw new KakaoTalkError('message_history_invalid', 'message_history_invalid')
   }
   return value as Array<Record<string, unknown>>
@@ -1312,6 +1316,7 @@ function formatMessages(
   count: number,
   chatId: string,
   nameCache: MemberNameCache,
+  observe?: HistoryObserver,
 ): KakaoMessage[] {
   // Select the suffix before projecting it. Wall-clock ties or reversals must
   // not discard a newer native log that the caller can no longer recover.
@@ -1321,7 +1326,16 @@ function formatMessages(
     return a < b ? -1 : a > b ? 1 : 0
   })
 
-  return logs.slice(-count).map((log) => formatForwardMessage(log, chatId, nameCache))
+  const selected = logs.slice(-count)
+  if (observe) {
+    try {
+      const collected = new Set(logs.map(log => longToString(log.logId)))
+      const kept = new Set(selected.map(log => longToString(log.logId)))
+      observe({ method: 'getMessages', result: 'suffix_selection', distinct: collected.size, selected: selected.length },
+        id => collected.has(id), id => kept.has(id))
+    } catch { /* Delivery never depends on the observer. */ }
+  }
+  return selected.map((log) => formatForwardMessage(log, chatId, nameCache))
 }
 
 function formatForwardMessage(log: Record<string, unknown>, chatId: string, nameCache: MemberNameCache): KakaoMessage {
@@ -1344,6 +1358,62 @@ function formatForwardMessage(log: Record<string, unknown>, chatId: string, name
   }
 }
 
+type HistoryMethod = 'MCHATLOGS' | 'SYNCMSG' | 'CHATINFO'
+type HistoryEvidence =
+  | { method: HistoryMethod; result: 'closed' | 'rejected' | 'invalid_status'; status?: number; source?: string }
+  | { method: HistoryMethod; result: 'response'; shape?: 'missing' | 'null' | 'invalid' | 'array'
+      rawRows?: number; rowsBeyondCursor?: number; validRows?: boolean; eof?: boolean; isOK?: boolean }
+  | { method: 'getMessages'; result: 'suffix_selection'; distinct: number; selected: number }
+  | { method: HistoryMethod; result: 'cursor_filter'; afterCursor: number; distinct: number; selected: number }
+type HistoryObserver = (evidence: HistoryEvidence, contains?: (logId: string) => boolean,
+  selected?: (logId: string) => boolean) => void
+
+// Keep the original acknowledgement and validation owners. A synthetic close
+// is not a server reply. Only expose membership predicates, never packet data.
+function checkHistoryResponse(response: LocoPacket, method: HistoryMethod, chatId: string,
+  observe?: HistoryObserver, requestedCursor?: Long) {
+  try {
+    assertLocoOk(response, method)
+  } catch (error) {
+    if (observe) {
+      try {
+        if (error instanceof LocoResponseError && error.responseFailureKind === 'provider_rejection') {
+          observe({ method, result: 'rejected', status: error.serverStatus, source: error.responseStatusSource })
+        } else {
+          observe({ method, result: isSyntheticConnectionClose(response) ? 'closed' : 'invalid_status' })
+        }
+      } catch { /* Observers cannot replace the first failure. */ }
+    }
+    throw error
+  }
+  if (!observe) return
+  try {
+    if (method === 'CHATINFO') return void observe({ method, result: 'response' })
+    const { chatLogs, eof, isOK } = response.body
+    const shape = Array.isArray(chatLogs) ? 'array' : chatLogs === undefined ? 'missing' : chatLogs === null ? 'null' : 'invalid'
+    const evidence: HistoryEvidence = { method, result: 'response', shape }
+    if (typeof eof === 'boolean') evidence.eof = eof
+    if (typeof isOK === 'boolean') evidence.isOK = isOK
+    if (!Array.isArray(chatLogs)) return void observe(evidence)
+    const ids = new Set<string>()
+    // The recent reader checks page progress but does not filter individual
+    // rows. Report that boundary separately from its final suffix selection.
+    const boundary = requestedCursor && BigInt(requestedCursor.toUnsigned().toString())
+    let beyond = 0
+    let valid = true
+    for (const log of chatLogs) {
+      const id = historyRowId(log, chatId)
+      if (id === null) valid = false
+      else {
+        ids.add(id)
+        if (boundary !== undefined && BigInt(id) > boundary) beyond++
+      }
+    }
+    if (boundary !== undefined && valid) evidence.rowsBeyondCursor = beyond
+    observe({ ...evidence, rawRows: chatLogs.length, validRows: valid }, valid ? id => ids.has(id) : undefined)
+  } catch { /* Do not alter delivery, retries or validation. */ }
+}
+
 function buildMessagePage(
   logs: Array<Record<string, unknown>>,
   count: number,
@@ -1351,13 +1421,17 @@ function buildMessagePage(
   protocolComplete: boolean,
   chatId: string,
   nameCache: MemberNameCache,
+  observe?: HistoryObserver,
+  method: HistoryMethod = 'MCHATLOGS',
 ): KakaoMessagePage {
   const cursorValue = BigInt(cursor.toString())
+  let afterCursor = 0
   const unique = new Map<string, Record<string, unknown>>()
 
   for (const log of logs) {
     const logId = longToString(log.logId)
     if (BigInt(logId) <= cursorValue) continue
+    afterCursor++
     if (!unique.has(logId)) unique.set(logId, log)
   }
 
@@ -1368,6 +1442,14 @@ function buildMessagePage(
   })
   const selected = ordered.slice(0, count)
   const nextCursor = selected.at(-1)?.[0] ?? null
+  if (observe) {
+    try {
+      const passed = new Set(unique.keys())
+      const kept = new Set(selected.map(([id]) => id))
+      observe({ method, result: 'cursor_filter', afterCursor, distinct: unique.size, selected: selected.length },
+        id => passed.has(id), id => kept.has(id))
+    } catch { /* A diagnostic sink cannot invalidate this page. */ }
+  }
 
   return {
     messages: selected.map(([, log]) => formatForwardMessage(log, chatId, nameCache)),
@@ -2119,7 +2201,7 @@ export class KakaoTalkClient {
    * returns more entries than requested, the oldest entries are returned and
    * `complete` remains false so callers can continue from `next_cursor`.
    */
-  async getMessagePage(chatId: string, options?: { count?: number; from?: string }): Promise<KakaoMessagePage> {
+  async getMessagePage(chatId: string, options?: { count?: number; from?: string; onHistoryEvidence?: HistoryObserver }): Promise<KakaoMessagePage> {
     const count = options?.count ?? 100
     if (!Number.isInteger(count) || count < 1 || count > 100) {
       throw new KakaoTalkError('Message page count must be an integer between 1 and 100', 'invalid_message_page_count')
@@ -2133,11 +2215,11 @@ export class KakaoTalkClient {
       this.assertHistorySession(session)
       const response = await session.getChatLogs([parsedChatId], [cursor])
       this.assertHistorySession(session)
-      assertLocoOk(response, 'MCHATLOGS')
+      checkHistoryResponse(response, 'MCHATLOGS', normalizedChatId, options?.onHistoryEvidence)
       const batch = validatedHistoryRows(response.body.chatLogs ?? [], normalizedChatId)
 
       if (batch.length > 0) {
-        return buildMessagePage(batch, count, cursor, response.body.eof === true, normalizedChatId, this.nameCache)
+        return buildMessagePage(batch, count, cursor, response.body.eof === true, normalizedChatId, this.nameCache, options?.onHistoryEvidence)
       }
 
       // CHATINFO is read-only and supplies a fresh lastLogId even for rooms
@@ -2145,7 +2227,7 @@ export class KakaoTalkClient {
       // advance server-side unread state.
       const chatInfoResponse = await session.getChannelInfo(parsedChatId)
       this.assertHistorySession(session)
-      assertLocoOk(chatInfoResponse, 'CHATINFO')
+      checkHistoryResponse(chatInfoResponse, 'CHATINFO', normalizedChatId, options?.onHistoryEvidence)
       const maxLogId = extractChannelMaxLogId(chatInfoResponse.body as Record<string, unknown>, normalizedChatId)
       if (maxLogId.lessThanOrEqual(cursor.toUnsigned())) {
         return { messages: [], next_cursor: null, complete: true }
@@ -2153,7 +2235,7 @@ export class KakaoTalkClient {
 
       const syncResponse = await session.syncMessages(parsedChatId, 0, cursor, maxLogId)
       this.assertHistorySession(session)
-      assertLocoOk(syncResponse, 'SYNCMSG')
+      checkHistoryResponse(syncResponse, 'SYNCMSG', normalizedChatId, options?.onHistoryEvidence)
       if (syncResponse.body.chatLogs != null && !Array.isArray(syncResponse.body.chatLogs)) {
         throw new Error('message_history_invalid')
       }
@@ -2173,7 +2255,7 @@ export class KakaoTalkClient {
         syncResponse.body.isOK === true ||
         (maxReturned !== null && maxReturned.toUnsigned().greaterThanOrEqual(maxLogId))
 
-      return buildMessagePage(syncBatch, count, cursor, protocolComplete, normalizedChatId, this.nameCache)
+      return buildMessagePage(syncBatch, count, cursor, protocolComplete, normalizedChatId, this.nameCache, options?.onHistoryEvidence, 'SYNCMSG')
     } catch (error) {
       throw wrapError(error, 'get_message_page_failed')
     }
@@ -2182,7 +2264,7 @@ export class KakaoTalkClient {
   /** Read the first forward page after a verified watermark on the ready session. */
   async getMessagePageReadOnlyOnce(
     chatId: string,
-    options: { from: string; count?: number; signal?: AbortSignal },
+    options: { from: string; count?: number; signal?: AbortSignal; onHistoryEvidence?: HistoryObserver },
   ): Promise<KakaoMessagePage> {
     const room = parseReadStateInput(chatId, 'chat')
     const cursor = parseReadStateInput(options.from, 'log')
@@ -2195,9 +2277,9 @@ export class KakaoTalkClient {
     try {
       const response = await session.getChatLogs([room], [cursor])
       check()
-      assertLocoOk(response, 'MCHATLOGS')
+      checkHistoryResponse(response, 'MCHATLOGS', chatId, options?.onHistoryEvidence)
       const rows = validatedHistoryRows(response.body.chatLogs ?? [], chatId)
-      const page = buildMessagePage(rows, count, cursor.toUnsigned(), response.body.eof === true, chatId, this.nameCache)
+      const page = buildMessagePage(rows, count, cursor.toUnsigned(), response.body.eof === true, chatId, this.nameCache, options?.onHistoryEvidence)
       if (!page.messages.length) {
         throw new KakaoTalkError('Forward read did not prove a successor', 'message_history_unavailable')
       }
@@ -2227,7 +2309,7 @@ export class KakaoTalkClient {
     return this.getMessagesOnSession(session!, chatId, { count }, check)
   }
 
-  async getMessages(chatId: string, options?: { count?: number; from?: string; recentAfter?: string }): Promise<KakaoMessage[]> {
+  async getMessages(chatId: string, options?: { count?: number; from?: string; recentAfter?: string; onHistoryEvidence?: HistoryObserver }): Promise<KakaoMessage[]> {
     const anchor = options?.recentAfter
     const count = options?.count ?? 20
     if (anchor !== undefined) {
@@ -2254,7 +2336,7 @@ export class KakaoTalkClient {
   }
 
   private async getMessagesOnSession(session: LocoSession, chatId: string,
-    options?: { count?: number; from?: string; bulkOnly?: true }, readOnlyCheck?: () => void): Promise<KakaoMessage[]> {
+    options?: { count?: number; from?: string; bulkOnly?: true; onHistoryEvidence?: HistoryObserver }, readOnlyCheck?: () => void): Promise<KakaoMessage[]> {
     try {
       this.assertHistorySession(session)
       readOnlyCheck?.()
@@ -2276,7 +2358,7 @@ export class KakaoTalkClient {
           const response = await session.getChatLogs([cid], [cur])
           this.assertHistorySession(session)
           readOnlyCheck?.()
-          assertLocoOk(response, 'MCHATLOGS')
+          checkHistoryResponse(response, 'MCHATLOGS', chatId, options?.onHistoryEvidence, cur)
           const batch = validatedHistoryRows(response.body.chatLogs ?? [], chatId)
           if (batch.length === 0) {
             // Empty alone does not prove a current suffix. Keep the validated
@@ -2299,7 +2381,7 @@ export class KakaoTalkClient {
             throw new KakaoTalkError('message_history_stalled', 'message_history_stalled')
           }
           if (response.body.eof === true) {
-            return formatMessages(allMessages, count, chatId, this.nameCache)
+            return formatMessages(allMessages, count, chatId, this.nameCache, options?.onHistoryEvidence)
           }
 
           cur = maxLog
@@ -2337,20 +2419,20 @@ export class KakaoTalkClient {
       // A missing/stale login watermark proves neither emptiness nor currency.
       const chatInfoResponse = await session.getChannelInfo(cid)
       this.assertHistorySession(session)
-      assertLocoOk(chatInfoResponse, 'CHATINFO')
+      checkHistoryResponse(chatInfoResponse, 'CHATINFO', chatId, options?.onHistoryEvidence)
       const maxLogId = extractChannelMaxLogId(chatInfoResponse.body as Record<string, unknown>, chatId)
       if (maxLogId.lessThanOrEqual(cur.toUnsigned())) {
         if (allMessages.length > 0 && maxLogId.lessThan(cur.toUnsigned())) {
           throw new Error('message_history_target_changed')
         }
-        return formatMessages(allMessages, count, chatId, this.nameCache)
+        return formatMessages(allMessages, count, chatId, this.nameCache, options?.onHistoryEvidence)
       }
 
       let reachedEnd = false
       for (let page = 0; page < MAX_PAGES; page++) {
         const response = await session.syncMessages(cid, 0, cur, maxLogId)
         this.assertHistorySession(session)
-        assertLocoOk(response, 'SYNCMSG')
+        checkHistoryResponse(response, 'SYNCMSG', chatId, options?.onHistoryEvidence, cur)
         const batch = validatedHistoryRows(response.body.chatLogs ?? [], chatId)
         if (batch.length === 0) {
           // The room holds nothing this account can read: MCHATLOGS answered
@@ -2391,7 +2473,7 @@ export class KakaoTalkClient {
         })
       }
 
-      return formatMessages(allMessages, count, chatId, this.nameCache)
+      return formatMessages(allMessages, count, chatId, this.nameCache, options?.onHistoryEvidence)
     } catch (error) {
       throw new KakaoTalkError('message_history_unavailable', 'get_messages_failed', { cause: error })
     }

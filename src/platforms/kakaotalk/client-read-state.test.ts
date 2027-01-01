@@ -758,6 +758,98 @@ test('one-shot forward history preserves the first rows and the unsigned native 
   } finally { f.client.close() }
 })
 
+test('history evidence separates missing, empty, filtered, invalid, refused and unanswered reads', async () => {
+  const f = historyFixture()
+  const evidence: unknown[] = []
+  const read = () => f.client.getMessagePageReadOnlyOnce('100', { from: '39',
+    onHistoryEvidence: (event, has, selected) => evidence.push([event, has?.('40'), selected?.('40')]) })
+  try {
+    const base = { method: 'MCHATLOGS', result: 'response' }
+    const filtered = { method: 'MCHATLOGS', result: 'cursor_filter', afterCursor: 0, distinct: 0, selected: 0 }
+    for (const [response, expected] of [
+      [packet({}), [{ ...base, shape: 'missing' }, undefined, undefined]],
+      [packet({ chatLogs: null }), [{ ...base, shape: 'null' }, undefined, undefined]],
+      [packet({ chatLogs: [] }), [{ ...base, shape: 'array', rawRows: 0, validRows: true }, false, undefined]],
+      [packet({ chatLogs: [f.row(38), f.row(39)] }), [{ ...base, shape: 'array', rawRows: 2, validRows: true }, false, undefined]],
+    ] as const) {
+      f.setMchat(async () => response)
+      await assert.rejects(read, { code: 'message_history_unavailable' })
+      assert.deepEqual(evidence.splice(0), [expected, [filtered, false, false]])
+    }
+    for (const [response, expected] of [
+      [packet({ chatLogs: 'secret' }), { ...base, shape: 'invalid' }],
+      [packet({ chatLogs: [f.row(40, 200)] }), { ...base, shape: 'array', rawRows: 1, validRows: false }],
+      [packet({ status: -805 }), { method: 'MCHATLOGS', result: 'rejected', status: -805, source: 'body' }],
+      [packet({}, -5), { method: 'MCHATLOGS', result: 'rejected', status: -5, source: 'packet' }],
+      [packet({ error: 'connection closed' }, -1), { method: 'MCHATLOGS', result: 'closed' }],
+    ] as const) {
+      f.setMchat(async () => response)
+      await assert.rejects(read)
+      assert.deepEqual(evidence.splice(0), [[expected, undefined, undefined]])
+    }
+    f.setMchat(async () => { throw new Error('timeout') })
+    await assert.rejects(read)
+    assert.deepEqual(evidence, [])
+    assert.deepEqual(f.calls.map(c => c.method), Array(10).fill('MCHATLOGS'))
+  } finally { f.client.close() }
+})
+
+test('history evidence records exact unsigned membership before slicing and does not control delivery', async () => {
+  const f = historyFixture()
+  try {
+    const anchor = '9223372036854775809', first = '9223372036854775810', last = '9223372036854775811'
+    const evidence: unknown[] = []
+    f.setMchat(async () => packet({ chatLogs: [anchor, last, first, first].map(id => f.row(id)), eof: false }))
+    const page = await f.client.getMessagePageReadOnlyOnce('100', { from: anchor, count: 1,
+      onHistoryEvidence(event, has, selected) {
+        evidence.push([event, [anchor, first, last].map(id => has?.(id)), selected && [first, last].map(selected)])
+        throw new Error('observer failure')
+      } })
+    assert.deepEqual(page.messages.map(m => m.log_id), [first])
+    assert.deepEqual(evidence, [
+      [{ method: 'MCHATLOGS', result: 'response', shape: 'array', rawRows: 4, validRows: true, eof: false },
+        [true, true, true], undefined],
+      [{ method: 'MCHATLOGS', result: 'cursor_filter', afterCursor: 3, distinct: 2, selected: 1 },
+        [false, true, true], [true, false]],
+    ])
+    assert.equal(f.calls.length, 1)
+  } finally { f.client.close() }
+})
+
+test('history evidence separates cursor progress from the recent suffix limit', async () => {
+  const f = historyFixture()
+  try {
+    const events: unknown[] = []
+    f.setMchat(async () => packet({ chatLogs: [9, 10, 11, 11, 12].map(id => f.row(id)), eof: true }))
+    const rows = await f.client.getMessages('100', { from: '10', count: 1,
+      onHistoryEvidence: (event, has, kept) => events.push([event, has?.('11'), kept?.('11')]) })
+    assert.deepEqual(rows.map(row => row.log_id), ['12'])
+    assert.deepEqual(events, [
+      [{ method: 'MCHATLOGS', result: 'response', shape: 'array', rawRows: 5, validRows: true,
+        eof: true, rowsBeyondCursor: 3 }, true, undefined],
+      [{ method: 'getMessages', result: 'suffix_selection', distinct: 4, selected: 1 }, true, false],
+    ])
+    assert.equal(f.calls.length, 1)
+  } finally { f.client.close() }
+})
+
+test('history evidence attributes fallback rows to SYNCMSG and keeps recent reads separate', async () => {
+  const f = historyFixture()
+  try {
+    const steps: string[] = []
+    const options = { from: '10', onHistoryEvidence(event: { method: string; result: string }) {
+      steps.push(event.method + '/' + event.result)
+    } }
+    const fallback = ['MCHATLOGS/response', 'CHATINFO/response', 'SYNCMSG/response']
+    const page = await f.client.getMessagePage('100', options)
+    assert.equal(page.messages.length, 3)
+    assert.deepEqual(steps.splice(0), [...fallback, 'SYNCMSG/cursor_filter'])
+    assert.equal((await f.client.getMessages('100', options)).length, 3)
+    assert.deepEqual(steps, [...fallback, 'getMessages/suffix_selection'])
+    assert.deepEqual(f.calls.map(c => c.method), Array(2).fill(['MCHATLOGS', 'CHATINFO', 'SYNCMSG']).flat())
+  } finally { f.client.close() }
+})
+
 test('one-shot forward history uses the default count and the protocol completion bit', async () => {
   const f = historyFixture()
   try {
